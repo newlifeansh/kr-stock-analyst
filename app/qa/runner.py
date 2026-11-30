@@ -660,6 +660,7 @@ PYTEST_QA_CASE_TESTS: dict[str, tuple[str, ...]] = {
         "tests.test_data_signal_qa.test_live_dated_kis_403_requires_verified_current_day_replay_source",
         "tests.test_data_signal_qa.test_live_dated_kis_accepts_only_verified_latest_completed_session",
         "tests.test_signal_entry_evidence.test_completed_regular_session_probe_requires_verified_session_close",
+        "tests.test_app.test_signal_data_quality_endpoint_can_probe_sources_without_caching",
         "tests.test_data_signal_qa."
         "test_live_krx_holiday_skips_only_session_dependent_close_evidence",
         "tests.test_data_signal_qa."

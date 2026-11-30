@@ -192,11 +192,13 @@ def test_production_page_summary_endpoint_rejects_cross_site_requests():
 
 
 def test_signal_data_quality_endpoint_can_probe_sources_without_caching(monkeypatch):
+    quality_time = datetime(2026, 12, 1, 6, 30, tzinfo=ZoneInfo("Asia/Seoul"))
     monkeypatch.setattr(
         "app.main.signal_data_quality_status",
         lambda _db, _settings: {
             "status": "ready",
             "strategy_version": "position-lifecycle-v7.4",
+            "as_of": quality_time,
         },
     )
     monkeypatch.setattr(
@@ -204,10 +206,18 @@ def test_signal_data_quality_endpoint_can_probe_sources_without_caching(monkeypa
         lambda _settings, sample_code: {
             "status": "ready",
             "sample_code": sample_code,
-            "items": [{"key": "price", "state": "ready"}],
+            "items": [
+                {"key": "price", "state": "ready"},
+                {"key": "kis_historical_intraday", "state": "invalid"},
+            ],
         },
     )
 
+    def stored_probe(_db, code, *, now):
+        assert now == quality_time
+        return {"code": code, "state": "ready", "trade_date": "2026-11-30"}
+
+    monkeypatch.setattr("app.main.completed_regular_session_probe", stored_probe)
     response = TestClient(app).get(
         "/meta/signal-data-quality?probe=true&sample_code=005930"
     )
@@ -218,6 +228,7 @@ def test_signal_data_quality_endpoint_can_probe_sources_without_caching(monkeypa
     assert response.json()["strategy_version"] == "position-lifecycle-v7.4"
     assert response.json()["api_probe"]["sample_code"] == "005930"
     assert response.json()["api_probe"]["items"][0]["state"] == "ready"
+    assert response.json()["completed_regular_session"]["trade_date"] == "2026-11-30"
 
 
 def test_root_redirects_to_korea_dashboard():

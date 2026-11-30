@@ -6034,7 +6034,7 @@ def signal_data_quality(
             for item in payload["api_probe"]["items"]
         ):
             payload["completed_regular_session"] = completed_regular_session_probe(
-                db, normalized_code, now=payload["as_of"]
+                db, normalized_code, now=payload.get("as_of")
             )
     return payload
 
