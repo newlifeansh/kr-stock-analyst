@@ -818,6 +818,44 @@ def _http_probe(
         }
 
 
+def completed_regular_session_probe(
+    db: Session, code: str, *, now: Optional[datetime] = None,
+) -> dict[str, Any]:
+    """Summarize verified stored replay evidence without exporting raw trades."""
+    from app.services.market_calendar import krx_session_hours
+    from app.services.regular_session_prices import (
+        UnverifiedRegularSessionPrice,
+        load_regular_session_evidence,
+    )
+
+    day = latest_completed_korea_market_session_date(_kst(now))
+    if day is None:
+        return {"state": "unavailable", "code": code}
+    details = {"code": code, "trade_date": day.isoformat()}
+    try:
+        evidence = load_regular_session_evidence(db, code, day, allow_bounded=True)
+    except UnverifiedRegularSessionPrice:
+        return {**details, "state": "unavailable"}
+    rows = evidence["regular_rows"]
+    hours = krx_session_hours(day)
+    if not rows or not (
+        rows[0]["trade_time"] <= hours.stamp(9, 2)
+        and rows[-1]["trade_time"] == hours.stamp(15, 30)
+        and rows[-1]["volume"] > 0
+    ):
+        return {**details, "state": "incomplete"}
+    return {
+        **details,
+        "state": "ready",
+        "source": evidence["source"],
+        "coverage_basis": evidence.get("coverage_basis"),
+        "points": len(rows),
+        "first_time": rows[0]["trade_time"],
+        "last_time": rows[-1]["trade_time"],
+        "closing_trade_volume": rows[-1]["volume"],
+    }
+
+
 def probe_signal_source_apis(
     settings: Settings,
     *,

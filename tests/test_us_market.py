@@ -2,8 +2,10 @@ from copy import deepcopy
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+import json
 
 import pytest
+import requests
 
 from app.services import us_market
 
@@ -349,6 +351,64 @@ def test_completed_session_quote_uses_dated_nasdaq_detail_when_prior_last_sale_d
             us_market.fetch_us_completed_session_quote(
                 "WDS", completed_date, refresh=True, prior_screen=bad_screen,
             )
+
+
+def test_completed_session_quote_validates_subcent_nasdaq_close_and_cap(monkeypatch):
+    completed_date = date(2026, 11, 30)
+    prior_time = int(datetime(2026, 11, 27, 18, 0, tzinfo=UTC).timestamp())
+    completed_time = int(datetime(2026, 11, 30, 21, 0, tzinfo=UTC).timestamp())
+    quote = {
+        "symbol": "WDS", "quoteType": "EQUITY", "exchange": "NYQ",
+        "currency": "USD", "regularMarketTime": completed_time, "regularMarketPrice": 20.86,
+    }
+    screen = {
+        "screen_as_of": "2026-11-27", "screen_exchange": "NYSE",
+        "screen_last_price": Decimal("20.675"), "screen_market_cap": Decimal("39305245457"),
+    }
+    chart = {
+        "meta": {"symbol": "WDS", "instrumentType": "EQUITY",
+                 "exchangeName": "NYQ", "currency": "USD"},
+        "timestamp": [prior_time, completed_time],
+        "indicators": {"quote": [{"close": [20.6800003, 20.8600006]}]},
+    }
+    detail = {
+        "info": {
+            "symbol": "WDS", "assetClass": "STOCKS", "exchange": "NYSE",
+            "secondaryData": {
+                "lastSalePrice": "$20.855",
+                "lastTradeTimestamp": "Closed at Nov 30, 2026 4:00 PM ET",
+            },
+        },
+        "summary": {
+            "symbol": "WDS",
+            "summaryData": {
+                "Exchange": {"value": "NYSE"},
+                "PreviousClose": {"value": "$20.68"},
+                "MarketCap": {"value": "39,647,443,482"},
+            },
+        },
+    }
+    monkeypatch.setattr(us_market, "fetch_us_quote_price", lambda *_args, **_kwargs: quote)
+    monkeypatch.setattr(us_market, "fetch_chart_range", lambda *_args, **_kwargs: chart)
+
+    def get(url, **_kwargs):
+        response = requests.Response()
+        response.status_code = 200
+        response._content = json.dumps({"data": detail[url.rsplit("/", 1)[-1]]}).encode()
+        return response
+
+    monkeypatch.setattr(us_market.requests, "get", get)
+    repaired = us_market.fetch_us_completed_session_quote(
+        "WDS", completed_date, refresh=True, prior_screen=screen,
+    )
+    assert repaired["marketCap"] == 39_647_443_482
+    assert repaired["marketCapDerivation"] == "nasdaq_completed_detail_crosschecked_prior_screen_shares"
+
+    chart["indicators"]["quote"][0]["close"][1] = 20.861
+    with pytest.raises(ValueError, match="evidence is incomplete"):
+        us_market.fetch_us_completed_session_quote(
+            "WDS", completed_date, refresh=True, prior_screen=screen,
+        )
 
 
 def test_completed_session_quote_uses_verified_regular_price_when_chart_close_is_null(monkeypatch):

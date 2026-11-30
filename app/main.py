@@ -235,6 +235,7 @@ from app.services.signal_reconciliations import (
     apply_stock_signal_reconciliations,
 )
 from app.services.signal_data_quality import (
+    completed_regular_session_probe,
     probe_signal_source_apis,
     signal_data_quality_status,
 )
@@ -6028,6 +6029,13 @@ def signal_data_quality(
                 sample_code=normalized_code,
             ),
         )
+        if not any(
+            item.get("key") == "kis_historical_intraday" and item.get("state") == "ready"
+            for item in payload["api_probe"]["items"]
+        ):
+            payload["completed_regular_session"] = completed_regular_session_probe(
+                db, normalized_code, now=payload["as_of"]
+            )
     return payload
 
 

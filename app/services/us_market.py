@@ -1017,11 +1017,11 @@ def _nasdaq_completed_market_cap_from_detail(
         str(exchange_row.get("value") or "").upper()
         != str(prior_screen["screen_exchange"]).upper()
         or current_price is None or current_price <= 0
-        or abs(current_price - completed_close) > Decimal("0.005")
-        or current_price != completed_close.quantize(Decimal("0.01"))
+        # Nasdaq can retain sub-cent prices while Yahoo rounds to cents.
+        # Ignore binary float noise at the half-cent comparison boundary.
+        or abs(current_price - completed_close).quantize(Decimal("0.00001")) > Decimal("0.005")
         or previous_price is None or previous_price <= 0
-        or abs(previous_price - prior_close) > Decimal("0.005")
-        or previous_price != prior_close.quantize(Decimal("0.01"))
+        or abs(previous_price - prior_close).quantize(Decimal("0.00001")) > Decimal("0.005")
         or current_cap is None or current_cap <= 0
         or current_cap != current_cap.to_integral_value()
         or screen_price is None or screen_price <= 0

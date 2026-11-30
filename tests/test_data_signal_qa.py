@@ -3472,12 +3472,16 @@ def test_next_open_live_qa_keeps_only_verified_previous_close_buy_candidate() ->
         "status": "preliminary",
         "entry_execution_policy_version": "kr-close-next-open-entry-v1",
         "alert_eligible": True,
+        "next_open_candidate_verified": True,
     }
     check = _expired_preliminary_market_signal_codes
     assert check([candidate], "2026-11-12", opening) == []
     assert check([candidate], "2026-11-12", opening.replace(hour=9, minute=0)) == []
     assert check([candidate], "2026-11-12", opening.replace(hour=9, minute=10)) == ["005930"]
-    assert check([candidate], "2026-11-12", opening.replace(hour=8, minute=59)) == ["005930"]
+    assert check([candidate], "2026-11-12", opening.replace(hour=8, minute=59)) == []
+    friday_candidate = {**candidate, "signal_date": "2026-11-13"}
+    assert check([friday_candidate], "2026-11-13", opening.replace(day=15)) == []
+    assert check([friday_candidate], "2026-11-13", opening.replace(day=17)) == ["005930"]
     assert check([candidate], "2026-11-11", opening) == ["005930"]
     for changes in (
         {"signal_date": "2026-11-11"},
@@ -3485,6 +3489,7 @@ def test_next_open_live_qa_keeps_only_verified_previous_close_buy_candidate() ->
         {"entry_execution_policy_version": None},
         {"alert_eligible": False},
         {"execution_replay_state": "unverified"},
+        {"next_open_candidate_verified": False},
     ):
         assert check([{**candidate, **changes}], "2026-11-12", opening) == ["005930"]
     assert check([{**candidate, "signal_date": "2026-11-13"}], "2026-11-13", opening) == []
@@ -4033,6 +4038,47 @@ def test_live_dated_kis_403_requires_verified_current_day_replay_source(
     check = next(item for item in report["checks"] if item["id"] == "DATA-KIS-008")
     assert check["status"] == "fail"
     assert report["deployment_blocked"] is True
+
+
+@pytest.mark.qa_live
+def test_live_dated_kis_accepts_only_verified_latest_completed_session(monkeypatch):
+    from app.qa import runner
+
+    class StoredReplayApi(FakeReadOnlyApi):
+        stored_day = "2026-11-30"
+
+        def get(self, path: str, **params: object):
+            payload, meta = super().get(path, **params)
+            if path == "/meta/signal-data-quality":
+                payload = json.loads(json.dumps(payload))
+                payload["as_of"] = "2026-12-01T06:30:00+09:00"
+                payload["api_probe"]["items"] = [
+                    {"key": "kis_historical_intraday", "state": "invalid"},
+                ]
+                payload["completed_regular_session"] = {
+                    "code": "005930",
+                    "trade_date": self.stored_day,
+                    "state": "ready",
+                    "source": "kis+naver_krx_closing_auction",
+                    "first_time": "090000",
+                    "last_time": "153000",
+                    "points": 381,
+                    "closing_trade_volume": 20,
+                }
+            return payload, meta
+
+    monkeypatch.setattr(runner, "ReadOnlyApi", StoredReplayApi)
+    monkeypatch.setattr(runner, "_public_websocket_check", lambda *args, **kwargs: None)
+    report = run_data_signal_qa(mode="live", base_url="https://fixture-staging.test")
+    check = next(item for item in report["checks"] if item["id"] == "DATA-KIS-008")
+    assert check["status"] == "pass"
+    assert check["evidence"]["replay_source"] == "verified_stored_completed_session"
+    assert check["evidence"]["historical_kis_state"] == "invalid"
+
+    StoredReplayApi.stored_day = "2026-11-27"
+    report = run_data_signal_qa(mode="live", base_url="https://fixture-staging.test")
+    check = next(item for item in report["checks"] if item["id"] == "DATA-KIS-008")
+    assert check["status"] == "fail"
 
 
 @pytest.mark.qa_live

@@ -952,6 +952,43 @@ def test_source_probe_uses_current_naver_json_endpoints(monkeypatch):
     assert not any("company_list.naver" in call[0] for call in calls)
 
 
+def test_completed_regular_session_probe_requires_verified_session_close(monkeypatch):
+    from app.services import regular_session_prices
+    from app.services.signal_data_quality import completed_regular_session_probe
+
+    now = datetime(2026, 12, 1, 6, 30)
+    expected_day = date(2026, 11, 30)
+    db = object()
+    rows = [
+        {"trade_time": "090000", "volume": 10},
+        {"trade_time": "153000", "volume": 20},
+    ]
+
+    def load(session, code, day, *, allow_bounded):
+        assert session is db and code == "005930" and day == expected_day
+        assert allow_bounded is True
+        return {"regular_rows": rows, "source": "kis+naver_krx_closing_auction"}
+
+    monkeypatch.setattr(regular_session_prices, "load_regular_session_evidence", load)
+    assert completed_regular_session_probe(db, "005930", now=now) == {
+        "state": "ready",
+        "code": "005930",
+        "trade_date": "2026-11-30",
+        "source": "kis+naver_krx_closing_auction",
+        "coverage_basis": None,
+        "points": 2,
+        "first_time": "090000",
+        "last_time": "153000",
+        "closing_trade_volume": 20,
+    }
+    for bad_close in (
+        {"trade_time": "153200", "volume": 20},
+        {"trade_time": "153000", "volume": 0},
+    ):
+        rows[-1] = bad_close
+        assert completed_regular_session_probe(db, "005930", now=now)["state"] == "incomplete"
+
+
 def test_historical_kis_probe_requires_completed_dated_minutes(monkeypatch):
     from app.collectors.briefing import KisRestBriefingProvider
 

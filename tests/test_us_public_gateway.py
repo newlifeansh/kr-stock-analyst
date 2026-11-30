@@ -127,6 +127,35 @@ def test_us_gateway_unavailable_or_wrong_market_shell_never_falls_back(monkeypat
     assert response.headers["x-us-market-route"] == "invalid-upstream-shell"
 
 
+def test_us_gateway_distinguishes_railway_outage_from_application_404(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/us":
+            return httpx.Response(
+                404,
+                headers={"x-railway-fallback": "true"},
+                json={"message": "Application not found"},
+            )
+        return httpx.Response(404, json={"detail": "Stock not found"})
+
+    native_client = httpx.AsyncClient
+    monkeypatch.setattr(settings, "us_public_backend_url", "https://us.example.test")
+    monkeypatch.setattr(
+        "app.us_public_gateway.httpx.AsyncClient",
+        lambda **kwargs: native_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    client = TestClient(app)
+
+    unavailable = client.get("/us")
+    assert unavailable.status_code == 502
+    assert unavailable.headers["x-us-market-route"] == "upstream-unavailable"
+    assert unavailable.headers["cache-control"] == "no-store"
+
+    missing_stock = client.get("/us/stocks/UNKNOWN")
+    assert missing_stock.status_code == 404
+    assert missing_stock.json() == {"detail": "Stock not found"}
+    assert missing_stock.headers["x-us-market-route"] == "dedicated-service"
+
+
 def test_us_gateway_requires_distinct_https_origin_and_does_not_route_domestic():
     assert checked_backend_url("https://us.example.test/", "secretnote.cloud") == "https://us.example.test"
     for invalid in ("http://us.example.test", "https://secretnote.cloud", "https://us.example.test/path"):

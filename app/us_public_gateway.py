@@ -154,6 +154,8 @@ async def forward_us_http(request: Request, backend_url: str, target_path: str) 
                 content=await request.body(),
             )
     except httpx.HTTPError:
+        upstream = None
+    if upstream is None or upstream.headers.get("x-railway-fallback") == "true":
         return Response(
             content=b'US market service unavailable',
             status_code=502,

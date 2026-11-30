@@ -29,11 +29,8 @@ QaStatus = Literal["pass", "warn", "fail", "skip"]
 def _expired_preliminary_market_signal_codes(
     items: list[Any], universe_as_of: object, observed_now: datetime
 ) -> list[str]:
-    """Keep only the previous close's buy candidates during the next open alert window."""
-    from app.services.market_calendar import (
-        is_korea_market_session_date,
-        is_scheduled_korea_market_session_date,
-    )
+    """Check public candidate visibility independently of push dispatch hours."""
+    from app.services.market_calendar import is_scheduled_korea_market_session_date
     from app.services.quant_signals import (
         NEXT_OPEN_ENTRY_EFFECTIVE_DATE,
         NEXT_OPEN_ENTRY_POLICY_VERSION,
@@ -41,23 +38,25 @@ def _expired_preliminary_market_signal_codes(
 
     current = observed_now.astimezone(KST)
     today = current.date().isoformat()
-    previous = None
-    if (
-        current.date() >= NEXT_OPEN_ENTRY_EFFECTIVE_DATE
-        and is_korea_market_session_date(current.date(), current)
-        and time(9, 0) <= current.time() < time(9, 10)
-    ):
-        previous = next(
-            (
-                current.date() - timedelta(days=days_back)
-                for days_back in range(1, 15)
-                if is_scheduled_korea_market_session_date(
-                    current.date() - timedelta(days=days_back)
-                )
-            ),
+    previous_date = str(universe_as_of or "")[:10]
+    try:
+        completed_date = date.fromisoformat(previous_date)
+    except ValueError:
+        completed_date = None
+    candidate_window_open = False
+    if completed_date and NEXT_OPEN_ENTRY_EFFECTIVE_DATE <= completed_date < current.date():
+        following_days = (completed_date + timedelta(days=offset) for offset in range(1, 15))
+        next_session = next(
+            (session for session in following_days if is_scheduled_korea_market_session_date(session)),
             None,
         )
-    previous_date = previous.isoformat() if previous else None
+        candidate_window_open = bool(
+            next_session is not None
+            and (
+                current.date() < next_session
+                or (current.date() == next_session and current.time() < time(9, 10))
+            )
+        )
     expired = []
     for item in items:
         if not isinstance(item, dict) or not (
@@ -69,9 +68,9 @@ def _expired_preliminary_market_signal_codes(
         if signal_date == today:
             continue
         if (
-            previous_date
+            candidate_window_open
             and signal_date == previous_date
-            and str(universe_as_of or "")[:10] == previous_date
+            and item.get("next_open_candidate_verified") is True
             and item.get("side") == "buy"
             and item.get("entry_execution_policy_version")
             == NEXT_OPEN_ENTRY_POLICY_VERSION
@@ -659,6 +658,8 @@ PYTEST_QA_CASE_TESTS: dict[str, tuple[str, ...]] = {
         "tests.test_intraday_cache.test_krx_closing_auction_trade_requires_live_window_and_consistent_prints",
         "tests.test_signal_entry_evidence.test_current_day_kis_probe_requires_completed_matching_session",
         "tests.test_data_signal_qa.test_live_dated_kis_403_requires_verified_current_day_replay_source",
+        "tests.test_data_signal_qa.test_live_dated_kis_accepts_only_verified_latest_completed_session",
+        "tests.test_signal_entry_evidence.test_completed_regular_session_probe_requires_verified_session_close",
         "tests.test_data_signal_qa."
         "test_live_krx_holiday_skips_only_session_dependent_close_evidence",
         "tests.test_data_signal_qa."
@@ -793,6 +794,7 @@ PYTEST_QA_CASE_TESTS: dict[str, tuple[str, ...]] = {
         "test_canonical_us_gateway_routes_shell_assets_api_and_isolates_cookies",
         "tests.test_us_public_gateway."
         "test_us_gateway_unavailable_or_wrong_market_shell_never_falls_back",
+        "tests.test_us_public_gateway.test_us_gateway_distinguishes_railway_outage_from_application_404",
         "tests.test_us_public_gateway."
         "test_us_gateway_requires_distinct_https_origin_and_does_not_route_domestic",
         "tests.test_us_public_gateway."
@@ -1278,6 +1280,7 @@ PYTEST_QA_CASE_TESTS: dict[str, tuple[str, ...]] = {
         "test_completed_session_quote_rebuilds_stale_adr_from_chart_and_shares",
         "tests.test_us_market."
         "test_completed_session_quote_accepts_only_half_cent_prior_screen_rounding",
+        "tests.test_us_market.test_completed_session_quote_validates_subcent_nasdaq_close_and_cap",
         "tests.test_us_signal_universe."
         "test_prior_session_bridge_repairs_isolated_batch_omission_with_quote_price",
         "tests.test_us_signal_universe."
@@ -3387,6 +3390,12 @@ def _live_checks(
             _assert(
                 _valid_us_runtime_contract(feed, expected_version),
                 "미국 전략 생명주기 모델 replay 계약이 깨졌습니다.",
+                rollout_mode=feed.get("rollout_mode"),
+                execution_model=feed.get("execution_model"),
+                daily_setup_ready=feed.get("daily_setup_ready"),
+                daily_setup_data_state=feed.get("daily_setup_data_state"),
+                collector_fresh=feed.get("collector_fresh"),
+                universe_as_of=feed.get("universe_as_of"),
             )
             items = feed.get("items") or []
             _assert(isinstance(items, list), "미국 시그널 items가 배열이 아닙니다.")
@@ -4237,6 +4246,32 @@ def _live_checks(
                     "historical_kis_state": dated["state"],
                     **session,
                 }
+            stored = quality.get("completed_regular_session") or {}
+            if isinstance(stored, dict) and stored.get("state") == "ready" and stored.get("code") == "005930":
+                from app.services.market_calendar import (
+                    krx_session_hours,
+                    latest_completed_korea_market_session_date,
+                )
+
+                quality_time = _stream_timestamp(quality.get("as_of"), "quality.as_of")
+                completed_day = latest_completed_korea_market_session_date(quality_time)
+                if completed_day and stored.get("trade_date") == completed_day.isoformat():
+                    hours = krx_session_hours(completed_day)
+                    if (
+                        int(stored.get("points") or 0) > 0
+                        and hours.stamp(9, 0) <= str(stored.get("first_time") or "") <= hours.stamp(9, 2)
+                        and stored.get("last_time") == hours.stamp(15, 30)
+                        and int(stored.get("closing_trade_volume") or 0) > 0
+                        and stored.get("source")
+                    ):
+                        return {
+                            **session,
+                            **stored,
+                            "replay_source": "verified_stored_completed_session",
+                            "historical_kis_state": dated.get("state"),
+                            "historical_kis_http_status": dated.get("http_status"),
+                            "historical_kis_failure_endpoint": dated.get("failure_endpoint"),
+                        }
             if session["is_krx_session"] is False:
                 raise QaSkip(
                     "KRX 휴장일이므로 당일 분봉·봉인 대체 경로 검증을 건너뜁니다.",
@@ -4271,9 +4306,10 @@ def _live_checks(
                 and same_day.get("trade_date") == seal.get("trade_date")
                 and int(seal.get("pending") or 0) == 0
                 and int(seal.get("version_mismatch") or 0) == 0,
-                "과거 KIS 분봉이 실패했고 당일 봉인 대체 근거도 검증되지 않았습니다.",
+                "날짜별 KIS 분봉과 완료 거래일 저장 자료 또는 당일 봉인 근거가 검증되지 않았습니다.",
                 historical_kis=dated,
                 current_day_kis=same_day,
+                completed_regular_session=stored,
                 seal=seal,
             )
             return {
@@ -4292,7 +4328,7 @@ def _live_checks(
         collector.check(
             "DATA-KIS-008",
             dated_kis_chart_contract,
-            pass_message="스테이징 서버의 날짜별 분봉 또는 장마감 당일 봉인 대체 경로를 확인했습니다.",
+            pass_message="날짜별 분봉, 검증된 완료 세션 저장 자료 또는 장마감 당일 봉인 경로를 확인했습니다.",
         )
 
         def current_day_seal_contract() -> dict[str, Any]:
@@ -4532,7 +4568,7 @@ def _live_checks(
                 )
                 _assert(
                     not expired_preliminary,
-                    "오늘 장 시작 알림 대상이 아닌 지난 예비 후보가 현재 시장 피드에 남아 있습니다.",
+                    "표시 유효기간이 지났거나 검증되지 않은 지난 예비 후보가 시장 피드에 남아 있습니다.",
                     expired_preliminary_codes=expired_preliminary,
                 )
                 verified = [
@@ -6784,6 +6820,12 @@ def _live_us_checks(
             _assert(
                 _valid_us_runtime_contract(feed, str(expected_version)),
                 "미국 전략 생명주기 모델 replay 계약이 깨졌습니다.",
+                rollout_mode=feed.get("rollout_mode"),
+                execution_model=feed.get("execution_model"),
+                daily_setup_ready=feed.get("daily_setup_ready"),
+                daily_setup_data_state=feed.get("daily_setup_data_state"),
+                collector_fresh=feed.get("collector_fresh"),
+                universe_as_of=feed.get("universe_as_of"),
             )
             universe_count = int(feed.get("universe_count") or 0)
             evaluated_count = int(feed.get("evaluated_count") or 0)
