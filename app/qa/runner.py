@@ -138,6 +138,7 @@ PYTEST_QA_CASE_TESTS: dict[str, tuple[str, ...]] = {
         "tests.test_complete_snapshots.test_etf_poll_skips_validated_body_and_rechecks_same_time_replacements",
         "tests.test_etf_profiles.test_etf_holdings_refresh_is_due_at_midnight_and_noon_kst",
         "tests.test_etf_profiles.test_full_etf_holdings_snapshot_keeps_last_complete_item_on_empty_refresh",
+        "tests.test_etf_profiles.test_full_etf_holdings_snapshot_detects_component_changes",
         "tests.test_etf_profiles.test_etf_profile_endpoint_uses_the_persisted_universe_item",
     ),
     "SIG-ENTRY-010": (

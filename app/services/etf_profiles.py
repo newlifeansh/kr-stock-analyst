@@ -30,7 +30,7 @@ NAVER_ETF_COMPONENT_URL = (
     "https://stock.naver.com/api/domestic/detail/{code}/ETFComponent"
 )
 NAVER_ETF_UNIVERSE_URL = (
-    "https://stock.naver.com/api/stockSecurity/etfs/v2/domestic"
+    "https://stock.naver.com/api/stockSecurity/etfs/v3/domestic"
 )
 ETF_HOLDINGS_SNAPSHOT_KEY = "etf_holdings_universe:v1"
 ETF_HOLDINGS_SNAPSHOT_SCHEMA_VERSION = 1

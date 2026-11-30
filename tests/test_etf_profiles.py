@@ -345,7 +345,7 @@ def test_full_etf_holdings_snapshot_detects_component_changes():
             return self._payload
 
     def fake_get(url, params=None, **_kwargs):
-        if url.endswith("/etfs/v2/domestic"):
+        if url.endswith("/etfs/v3/domestic"):
             return Response(
                 {
                     "hasNext": False,
@@ -406,7 +406,7 @@ def test_full_etf_holdings_snapshot_keeps_last_complete_item_on_empty_refresh():
             return self._payload
 
     def fake_get(url, **_kwargs):
-        if url.endswith("/etfs/v2/domestic"):
+        if url.endswith("/etfs/v3/domestic"):
             return Response(
                 {
                     "hasNext": False,
