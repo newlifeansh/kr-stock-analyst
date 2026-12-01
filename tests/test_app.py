@@ -2970,6 +2970,42 @@ def test_market_signal_feed_includes_delivered_preliminary_history(monkeypatch):
             db.commit()
 
 
+def test_market_feed_web_waits_for_collector_on_managed_scopes(monkeypatch):
+    from app import main as main_module
+
+    monkeypatch.setattr(main_module.settings, "process_role", "web")
+    monkeypatch.setattr(main_module, "_quant_signal_quote_refresh_active", lambda *_args: True)
+    monkeypatch.setattr(main_module, "_enforce_rate_limit", lambda *_args, **_kwargs: None)
+
+    def unexpected_refresh(*_args, **_kwargs):
+        pytest.fail("A web request started a collector-owned full scan")
+
+    for name in ("_market_quant_signal_live_quotes", "_refresh_market_quant_signal_snapshot",
+                 "_refresh_entry_filter_shadow_snapshot"):
+        monkeypatch.setattr(main_module, name, unexpected_refresh)
+
+    client = TestClient(app)
+    for payload, expected in (
+        (None, "preparing"),
+        ({
+            "status": "ready",
+            "strategy_version": main_module.STRATEGY_VERSION,
+            "snapshot_generated_at": datetime(2026, 10, 8, tzinfo=timezone.utc),
+            "items": [],
+        }, "refreshing"),
+    ):
+        monkeypatch.setattr(main_module, "load_market_quant_signal_snapshot",
+                            lambda *_args, **_kwargs: payload)
+        for scope in (
+            "universe_limit=150&limit=0&recent_days=30",
+            "universe_limit=150&limit=0&recent_days=90",
+            "universe_limit=100&limit=100&recent_days=30",
+        ):
+            result = client.get(f"/market/quant-signals?{scope}")
+            assert result.status_code == 200
+            assert result.json()["status"] == expected
+
+
 def test_stale_market_signal_snapshot_hides_preliminary_rows_and_refreshes(monkeypatch):
     from app import main as main_module
 

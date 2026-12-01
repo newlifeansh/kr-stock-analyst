@@ -452,6 +452,8 @@ PYTEST_QA_CASE_TESTS: dict[str, tuple[str, ...]] = {
         "tests.test_app.test_fresh_market_signal_snapshot_keeps_isolated_healthy_candidates_without_read_retry",
     ),
     "SIG-KR-SCOPE-001": (
+        "tests.test_app.test_market_feed_web_waits_for_collector_on_managed_scopes",
+        "tests.test_release_data_readiness.test_dashboard_readiness_waits_for_current_market_signal_snapshot",
         "tests.test_app.test_market_quant_signal_views_share_one_live_quote_scan",
         "tests.test_app.test_market_quant_signal_detail_worker_uses_separate_scope",
     ),

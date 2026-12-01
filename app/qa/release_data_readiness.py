@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -14,6 +15,8 @@ from urllib.request import Request, urlopen
 def dashboard_readiness(
     payload: dict[str, Any],
     market_payload: dict[str, Any] | None = None,
+    *,
+    snapshot_after: datetime | None = None,
 ) -> tuple[bool, dict[str, Any]]:
     datasets = payload.get("datasets") if isinstance(payload.get("datasets"), dict) else {}
     news = datasets.get("news") if isinstance(datasets.get("news"), dict) else {}
@@ -55,6 +58,17 @@ def dashboard_readiness(
             == "close-confirmed-intraday-trigger-v1"
         )
     )
+    if snapshot_after is not None:
+        summary["market_signal_required_after"] = snapshot_after.isoformat()
+        generated_raw = summary["market_signal_snapshot_generated_at"]
+        try:
+            generated = datetime.fromisoformat(str(generated_raw or "").replace("Z", "+00:00"))
+        except ValueError:
+            generated = None
+        market_ready = bool(
+            market_ready and generated and generated.utcoffset() is not None
+            and generated >= snapshot_after
+        )
     ready = bool(
         payload.get("status") == "ready"
         and news.get("state") == "ready"
@@ -132,6 +146,7 @@ def wait_for_readiness(
     base_url: str,
     wait_seconds: int,
     poll_seconds: int,
+    snapshot_after: datetime | None = None,
 ) -> dict[str, Any]:
     normalized_base = base_url.rstrip("/")
     deadline = time.monotonic() + max(1, wait_seconds)
@@ -147,7 +162,9 @@ def wait_for_readiness(
                     f"{normalized_base}/market/quant-signals"
                     "?universe_limit=150&limit=0&recent_days=30"
                 )
-                ready, last_summary = dashboard_readiness(payload, market_payload)
+                ready, last_summary = dashboard_readiness(
+                    payload, market_payload, snapshot_after=snapshot_after,
+                )
                 # Validate the exact secondary scope used by live QA too.
                 # limit=1 warms a different cache key and leaves the first
                 # full-scope request paying for quote fanout after readiness.
@@ -155,7 +172,9 @@ def wait_for_readiness(
                     f"{normalized_base}/market/quant-signals"
                     "?universe_limit=100&limit=100&recent_days=30"
                 )
-                scoped_ready, scoped_summary = dashboard_readiness(payload, scoped_payload)
+                scoped_ready, scoped_summary = dashboard_readiness(
+                    payload, scoped_payload, snapshot_after=snapshot_after,
+                )
                 last_summary["top100_live_scope"] = scoped_summary
                 ready = ready and scoped_ready
             else:
@@ -219,14 +238,24 @@ def main() -> int:
     parser.add_argument("--base-url", required=True)
     parser.add_argument("--wait-seconds", type=int, default=900)
     parser.add_argument("--poll-seconds", type=int, default=15)
+    parser.add_argument("--snapshot-after", type=datetime.fromisoformat)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    snapshot_after = args.snapshot_after
+    if snapshot_after is not None:
+        if snapshot_after.utcoffset() is None:
+            parser.error("--snapshot-after must include a time zone")
+        from app.services.market_calendar import is_korea_regular_market_session
+
+        if not is_korea_regular_market_session(snapshot_after):
+            snapshot_after = None
 
     result = wait_for_readiness(
         surface=args.surface,
         base_url=args.base_url,
         wait_seconds=args.wait_seconds,
         poll_seconds=args.poll_seconds,
+        snapshot_after=snapshot_after,
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(

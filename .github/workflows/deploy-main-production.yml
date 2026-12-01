@@ -130,6 +130,8 @@ jobs:
     needs: [gate, build_image]
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    outputs:
+      completed_at: ${{ steps.deployment_clock.outputs.completed_at }}
     environment:
       name: production
       url: ${{ vars.PRODUCTION_BASE_URL }}
@@ -238,6 +240,9 @@ jobs:
           wait_for_exact_image "$US_PRODUCTION_RAILWAY_PROJECT_ID" "$US_PRODUCTION_RAILWAY_COLLECTOR_SERVICE" "US collector"
           wait_for_exact_image "$PRODUCTION_RAILWAY_PROJECT_ID" "$PRODUCTION_RAILWAY_WEB_SERVICE" "domestic web"
           wait_for_exact_image "$PRODUCTION_RAILWAY_PROJECT_ID" "$PRODUCTION_RAILWAY_COLLECTOR_SERVICE" "domestic collector"
+      - name: Record completed production deployment time
+        id: deployment_clock
+        run: echo "completed_at=$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" >> "$GITHUB_OUTPUT"
 
   verify_production:
     needs: [gate, build_image, deploy_production]
@@ -284,6 +289,7 @@ jobs:
           --surface dashboard
           --base-url "$PRODUCTION_BASE_URL"
           --wait-seconds 900
+          --snapshot-after "${{ needs.deploy_production.outputs.completed_at }}"
           --output artifacts/qa-data-signal/dashboard-production-data-readiness.json
       - id: us_readiness
         name: Wait for current US production data

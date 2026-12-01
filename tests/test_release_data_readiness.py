@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 from app.qa.release_data_readiness import dashboard_readiness, us_readiness
 
 
@@ -83,6 +85,21 @@ def test_dashboard_readiness_waits_for_current_market_signal_snapshot():
     )
     assert ready is True
     assert evidence["market_signal_snapshot_generated_at"] is not None
+
+    deployed_at = datetime(2026, 10, 9, 3, 35, tzinfo=timezone.utc)
+    signal = {"status": "ready", "execution_model": "close-confirmed-intraday-trigger-v1"}
+    for timestamp, expected in (
+        ("2026-10-09T12:34:59+09:00", False),
+        ("2026-10-09T12:35:00+09:00", True),
+        ("2026-10-09T12:40:00+09:00", True),
+        ("2026-10-09T12:40:00", False),
+        (None, False),
+    ):
+        actual, _ = dashboard_readiness(
+            quality, {**signal, "snapshot_generated_at": timestamp},
+            snapshot_after=deployed_at,
+        )
+        assert actual is expected
 
 
 def test_us_readiness_rejects_schema_upgrade_and_empty_recommendations():

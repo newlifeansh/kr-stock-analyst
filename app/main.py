@@ -4692,7 +4692,16 @@ def get_market_quant_signals(
     db: Session = Depends(get_db),
 ):
     _enforce_rate_limit(request, "market_quant_signals", limit=30, window_seconds=60)
-    cache_key = ("market_quant_signals", universe_limit, limit, recent_days)
+    scope = (universe_limit, limit, recent_days)
+    cache_key = ("market_quant_signals", *scope)
+    collector_scope = scope in {
+        (MARKET_SIGNAL_UNIVERSE_LIMIT, 0, MARKET_SIGNAL_RECENT_DAYS),
+        (MARKET_SIGNAL_UNIVERSE_LIMIT, 0, MARKET_SIGNAL_DETAIL_RECENT_DAYS),
+        (100, 100, 30),
+    }
+    # Polling a shared scope from the web cannot start another full replay
+    # while the collector is already warming that scope.
+    can_refresh_here = not collector_scope or settings.runs_collectors()
     # Collector and web processes have separate memory caches. During the
     # session, read the shared snapshot so a web request cannot keep extending
     # the lifetime of a pre-refresh signal after the collector has updated it.
@@ -4707,7 +4716,7 @@ def get_market_quant_signals(
         )
         if payload is not None and not active_quote_refresh:
             market_quant_signal_cache.set(cache_key, payload, 300)
-    if payload is None:
+    if payload is None and can_refresh_here:
         refresh_lock = _market_quant_signal_scope_lock(universe_limit, limit, recent_days)
         if refresh_lock.acquire(blocking=False):
             try:
@@ -4737,12 +4746,10 @@ def get_market_quant_signals(
             finally:
                 refresh_lock.release()
     if payload is None:
-        background_tasks.add_task(
-            _refresh_market_quant_signal_snapshot,
-            universe_limit,
-            limit,
-            recent_days,
-        )
+        if can_refresh_here:
+            background_tasks.add_task(
+                _refresh_market_quant_signal_snapshot, universe_limit, limit, recent_days,
+            )
         payload = {
             "status": "preparing",
             "strategy_version": STRATEGY_VERSION,
@@ -4761,7 +4768,7 @@ def get_market_quant_signals(
         current_time = datetime.now(KST)
         payload = deepcopy(payload)
         payload = _attach_entry_filter_forward_comparison(db, payload)
-        if not isinstance(payload.get("filter_forward_comparison"), dict):
+        if can_refresh_here and not isinstance(payload.get("filter_forward_comparison"), dict):
             # A web-only deployment can be healthy while its collector is
             # still warming the fixed-cohort replay.  Kick the same guarded
             # refresh from the read path so the comparison cannot stay absent
@@ -4781,10 +4788,11 @@ def get_market_quant_signals(
         if stale_or_incomplete:
             payload["status"] = "refreshing"
             payload = _suppress_stale_preliminary_market_signals(payload, current_time)
-            background_tasks.add_task(
-                _refresh_market_quant_signal_snapshot, universe_limit, limit, recent_days,
-            )
-        elif _has_recovered_market_signal_inputs(db, payload):
+            if can_refresh_here:
+                background_tasks.add_task(
+                    _refresh_market_quant_signal_snapshot, universe_limit, limit, recent_days,
+                )
+        elif can_refresh_here and _has_recovered_market_signal_inputs(db, payload):
             # The dated evidence has already been collected. Keep the current
             # publication visible until the ordinary verified replay succeeds.
             background_tasks.add_task(
