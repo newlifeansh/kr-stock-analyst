@@ -1092,6 +1092,14 @@ def _canonical_ai_signal_revision_payload(
     return sanitize_pending_entry_signal_items(result)
 
 
+def _market_quant_signal_scope_lock(universe_limit: int, limit: int, recent_days: int):
+    if recent_days == MARKET_SIGNAL_DETAIL_RECENT_DAYS or (
+        universe_limit == 100 and limit == 100 and recent_days == 30
+    ):
+        return market_quant_signal_detail_refresh_lock
+    return market_quant_signal_refresh_lock
+
+
 def _refresh_market_quant_signal_snapshot(
     universe_limit: int = MARKET_SIGNAL_UNIVERSE_LIMIT,
     limit: int = 0,
@@ -1099,11 +1107,7 @@ def _refresh_market_quant_signal_snapshot(
     live_quotes: Optional[dict[str, dict[str, Any]]] = None,
     reuse_regular_preflight: bool = False,
 ) -> Optional[dict[str, Any]]:
-    refresh_lock = (
-        market_quant_signal_detail_refresh_lock
-        if recent_days == MARKET_SIGNAL_DETAIL_RECENT_DAYS
-        else market_quant_signal_refresh_lock
-    )
+    refresh_lock = _market_quant_signal_scope_lock(universe_limit, limit, recent_days)
     if not refresh_lock.acquire(blocking=False):
         return None
     try:
@@ -1266,10 +1270,11 @@ def _refresh_market_quant_signal_views_snapshot(
     )
     if current is None:
         return None
-    # Live readiness also consumes the bounded Top100 feed.  It must be
-    # published from the exact same verified quote frame as the canonical
-    # Top150 alert feed; otherwise a cold deployment can leave that scope
-    # stale even though the canonical snapshot is ready.
+    if quote_sink is not None:
+        # The collector publishes the secondary scopes from this verified frame
+        # without delaying the next canonical Top150 scan.
+        quote_sink.append(shared_quotes or {})
+        return current
     live_scope = _refresh_market_quant_signal_snapshot(
         universe_limit=100,
         limit=100,
@@ -1280,8 +1285,6 @@ def _refresh_market_quant_signal_views_snapshot(
     if live_scope is None:
         logger.warning("Market quant signal Top100 live scope refresh did not complete")
         return None
-    if quote_sink is not None:
-        quote_sink.append(shared_quotes or {})
     if not refresh_detail:
         return current
     detail = _refresh_market_quant_signal_snapshot(
@@ -1963,10 +1966,23 @@ async def _run_market_quant_signal_regular_evidence_retry_loop(
 async def _run_market_quant_signal_detail_refresh_loop(
     detail_quotes: asyncio.Queue,
 ) -> None:
-    """Refresh historical detail without holding up the 30-day alert feed."""
+    """Refresh the Top100 live scope and 90-day view from the canonical quote frame."""
     last_refresh_at: Optional[float] = None
     while True:
         quotes = await detail_quotes.get()
+        try:
+            live_scope = await asyncio.to_thread(
+                _refresh_market_quant_signal_snapshot,
+                universe_limit=100,
+                limit=100,
+                recent_days=30,
+                live_quotes=quotes,
+                reuse_regular_preflight=True,
+            )
+            if live_scope is None:
+                logger.warning("Market quant signal Top100 live scope refresh did not complete")
+        except Exception:  # pragma: no cover - operational safeguard
+            logger.exception("Market quant signal Top100 live scope refresh failed")
         if (
             last_refresh_at is not None
             and time_module.monotonic() - last_refresh_at < MARKET_SIGNAL_DETAIL_REFRESH_SECONDS
@@ -4692,11 +4708,7 @@ def get_market_quant_signals(
         if payload is not None and not active_quote_refresh:
             market_quant_signal_cache.set(cache_key, payload, 300)
     if payload is None:
-        refresh_lock = (
-            market_quant_signal_detail_refresh_lock
-            if recent_days == MARKET_SIGNAL_DETAIL_RECENT_DAYS
-            else market_quant_signal_refresh_lock
-        )
+        refresh_lock = _market_quant_signal_scope_lock(universe_limit, limit, recent_days)
         if refresh_lock.acquire(blocking=False):
             try:
                 current_time = datetime.now(KST)

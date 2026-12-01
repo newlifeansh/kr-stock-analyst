@@ -453,6 +453,7 @@ PYTEST_QA_CASE_TESTS: dict[str, tuple[str, ...]] = {
     ),
     "SIG-KR-SCOPE-001": (
         "tests.test_app.test_market_quant_signal_views_share_one_live_quote_scan",
+        "tests.test_app.test_market_quant_signal_detail_worker_uses_separate_scope",
     ),
     "DATA-KR-QUOTE-SESSION-001": (
         "tests.test_live_stock_quote.test_kis_source_session_and_business_date_are_preserved_for_every_venue",

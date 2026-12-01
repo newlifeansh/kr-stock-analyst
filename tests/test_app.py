@@ -1581,10 +1581,14 @@ def test_market_quant_signal_views_share_one_live_quote_scan(monkeypatch):
         (100, 100, 30, quotes, True),
     ]
 
+    scopes.clear()
+    scans.clear()
     quote_sink = []
     assert main_module._refresh_market_quant_signal_views_snapshot(
         refresh_detail=False, quote_sink=quote_sink
     ) == {"status": "ready"}
+    assert scans == [main_module.MARKET_SIGNAL_UNIVERSE_LIMIT]
+    assert scopes == [(main_module.MARKET_SIGNAL_UNIVERSE_LIMIT, 0, 30, quotes, False)]
     assert quote_sink == [quotes]
 
     monkeypatch.setattr(
@@ -1740,17 +1744,30 @@ def test_market_quant_signal_detail_worker_uses_separate_scope(monkeypatch):
 
     async def run_inline(function, *args, **kwargs):
         calls.append((function, kwargs))
-        raise asyncio.CancelledError
+        if len(calls) == 2:
+            raise asyncio.CancelledError
+        return {"status": "ready"}
 
     monkeypatch.setattr(main_module.asyncio, "to_thread", run_inline)
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(main_module._run_market_quant_signal_detail_refresh_loop(queue))
 
-    assert calls == [(
-        main_module._refresh_market_quant_signal_snapshot,
-        {"recent_days": 90, "live_quotes": {"005930": {"price": 100}},
-         "reuse_regular_preflight": True},
-    )]
+    assert calls == [
+        (
+            main_module._refresh_market_quant_signal_snapshot,
+            {"universe_limit": 100, "limit": 100, "recent_days": 30,
+             "live_quotes": {"005930": {"price": 100}}, "reuse_regular_preflight": True},
+        ),
+        (
+            main_module._refresh_market_quant_signal_snapshot,
+            {"recent_days": 90, "live_quotes": {"005930": {"price": 100}},
+             "reuse_regular_preflight": True},
+        ),
+    ]
+    assert calls[0][1]["live_quotes"] is calls[1][1]["live_quotes"]
+    assert main_module._market_quant_signal_scope_lock(100, 100, 30) is not (
+        main_module._market_quant_signal_scope_lock(150, 0, 30)
+    )
 
 
 @pytest.mark.qa_gate
