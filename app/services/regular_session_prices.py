@@ -7,6 +7,7 @@ fall back to an all-session daily candle. Legacy prices are never overwritten.
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Iterator, Sequence
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
@@ -1378,16 +1379,38 @@ def store_regular_session_evidence(
 def load_regular_session_evidence(
     db: Session, code: str, trade_date: date, *, allow_bounded: bool = False,
 ) -> dict[str, Any]:
-    global _validated_evidence_cache_bytes
+    return next(iter_regular_session_evidence(
+        db, code, (trade_date,), allow_bounded=allow_bounded,
+    ))[1]
+
+
+def iter_regular_session_evidence(
+    db: Session, code: str, trade_dates: Sequence[date], *, allow_bounded: bool = False,
+) -> Iterator[tuple[date, dict[str, Any]]]:
+    """Batch one symbol's reads and validate each date in the requested order."""
+    if not trade_dates:
+        return
     # A default dry-run must also work before the additive table is installed.
     # Do not create schema or write anything as a side effect of a read.
     if not inspect(db.connection()).has_table(SignalSessionPrice.__tablename__):
         raise UnverifiedRegularSessionPrice("정규장 가격 근거 테이블이 없습니다")
     states = ("ready", "bounded") if allow_bounded else ("ready",)
-    records = list(db.scalars(select(SignalSessionPrice).where(
-        SignalSessionPrice.code == code, SignalSessionPrice.trade_date == trade_date,
+    records_by_date: dict[date, list[SignalSessionPrice]] = {}
+    for record in db.scalars(select(SignalSessionPrice).where(
+        SignalSessionPrice.code == code, SignalSessionPrice.trade_date.in_(trade_dates),
         SignalSessionPrice.basis_version == REGULAR_PRICE_BASIS, SignalSessionPrice.state.in_(states),
-    )))
+    ).order_by(SignalSessionPrice.id)):
+        records_by_date.setdefault(record.trade_date, []).append(record)
+    for trade_date in trade_dates:
+        yield trade_date, _validate_regular_session_records(
+            records_by_date.get(trade_date, []), code, trade_date, states,
+        )
+
+
+def _validate_regular_session_records(
+    records: list[SignalSessionPrice], code: str, trade_date: date, states: tuple[str, ...],
+) -> dict[str, Any]:
+    global _validated_evidence_cache_bytes
     if not records:
         raise UnverifiedRegularSessionPrice(f"{code} {trade_date}: 검증된 정규장 가격이 없습니다")
     accepted = []

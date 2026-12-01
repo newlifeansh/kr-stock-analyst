@@ -1098,6 +1098,8 @@ PYTEST_QA_CASE_TESTS: dict[str, tuple[str, ...]] = {
     ),
     "SIG-KR-REGULAR-VALIDATION-CACHE-001": (
         "tests.test_regular_session_prices."
+        "test_regular_replay_batches_dated_evidence_without_skipping_validation",
+        "tests.test_regular_session_prices."
         "test_regular_loader_reuses_only_identical_validated_content",
         "tests.test_regular_session_prices."
         "test_regular_loader_rejects_missing_tampered_or_conflicting_ready_records",

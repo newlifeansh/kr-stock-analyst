@@ -22,7 +22,7 @@ from app.services.regular_session_prices import (
     REGULAR_PRICE_EFFECTIVE_DATE,
     UnverifiedRegularSessionPrice,
     _session_dates,
-    load_regular_session_evidence,
+    iter_regular_session_evidence,
 )
 
 
@@ -54,8 +54,9 @@ def regular_price_envelope(
             lower.append(copied)
             upper.append(copied)  # detached, read-only and identical at both endpoints
     start = max(effective_from, min(row.trade_date for row in rows))
-    for day in _session_dates(start, completed_through):
-        item = load_regular_session_evidence(db, code, day, allow_bounded=True)
+    for day, item in iter_regular_session_evidence(
+        db, code, _session_dates(start, completed_through), allow_bounded=True,
+    ):
         evidence[day] = item
         display = originals.get(day)
         for target, endpoint in ((lower, "lower"), (upper, "upper")):
@@ -131,7 +132,7 @@ def regular_ordered_paths(envelope: RegularPriceEnvelope) -> dict[date, list[qs.
     result = {}
     for day, evidence in envelope.evidence.items():
         if evidence.get("coverage_basis") in NAVER_SPARSE_PATH_COVERAGE_BASES:
-            # load_regular_session_evidence already recomputes both sources,
+            # Session evidence validation already recomputes both sources,
             # their opening-volume anchor and every bucket. Missing minutes
             # contain no traded volume: omit them, never invent executions.
             path = [qs.PriceBar(

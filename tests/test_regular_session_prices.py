@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine, select, func
+from sqlalchemy import create_engine, event, select, func
 from sqlalchemy.orm import Session
 
 from app.db import Base
@@ -469,6 +469,42 @@ def test_regular_loader_rejects_missing_tampered_or_conflicting_ready_records(db
     assert alternate.id != record.id
     with pytest.raises(rsp.UnverifiedRegularSessionPrice, match="충돌"):
         rsp.load_regular_session_evidence(db, "005930", DAY)
+
+
+def test_regular_replay_batches_dated_evidence_without_skipping_validation(db):
+    from app.services.regular_price_replay import regular_price_envelope
+
+    next_day = DAY + timedelta(days=1)
+    next_observed = OBSERVED + timedelta(days=1)
+    next_evidence = rsp.regular_session_evidence(
+        "005930", next_day,
+        [{**row, "trade_date": next_day.strftime("%Y%m%d")} for row in minute_rows()],
+        observed_at=next_observed,
+    )
+    first_evidence = evidence()
+    rsp.store_regular_session_evidence(db, first_evidence, observed_at=OBSERVED)
+    second = rsp.store_regular_session_evidence(db, next_evidence, observed_at=next_observed)
+    db.commit()
+    queries = []
+
+    def count_evidence_queries(_conn, _cursor, statement, _parameters, _context, _executemany):
+        if "FROM signal_session_price" in statement:
+            queries.append(statement)
+
+    engine = db.get_bind()
+    event.listen(engine, "before_cursor_execute", count_evidence_queries)
+    inputs = [DailyPrice(code="005930", trade_date=DAY)]
+    try:
+        envelope = regular_price_envelope(db, "005930", inputs, completed_through=next_day)
+    finally:
+        event.remove(engine, "before_cursor_execute", count_evidence_queries)
+    assert len(queries) == 1
+    assert envelope.evidence == {DAY: first_evidence, next_day: next_evidence}
+
+    second.payload = "{}"
+    db.commit()
+    with pytest.raises(rsp.UnverifiedRegularSessionPrice, match="무결성"):
+        regular_price_envelope(db, "005930", inputs, completed_through=next_day)
 
 
 def test_regular_loader_reuses_only_identical_validated_content(db, monkeypatch):
