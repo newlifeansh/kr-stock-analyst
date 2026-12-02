@@ -446,7 +446,7 @@ def test_staging_targets_and_qa_evidence_are_separate_for_both_products() -> Non
     }
     assert release_case["inputs"]["scheduled_live_qa"] == {
         "schedule": "read-only production dashboard and US only when US_MARKET_SERVICE_ENABLED is true",
-        "manual": "read-only production by default; explicit staging starts the isolated collector, waits for ready data, runs QA, and stops staging",
+        "manual": "live and browser QA default to production; explicit staging starts the isolated collector, waits for ready data, runs QA, and stops staging",
         "staging_readiness": "wait up to 1200 seconds for ready data and retain the readiness report even when the checks cannot start",
         "production_mutation": False,
     }
@@ -487,8 +487,8 @@ def test_scheduled_qa_never_reuses_the_preview_proxy() -> None:
         workflow = Path(".github/workflows", name).read_text(encoding="utf-8")
         assert """fromJSON(vars.US_MARKET_SERVICE_ENABLED == 'true' && '["dashboard","us"]' || '["dashboard"]')""" in workflow
         assert "QA_US_SERVICE_ENABLED: ${{ vars.US_MARKET_SERVICE_ENABLED == 'true' }}" in workflow
-        assert 'surface "${{ matrix.surface }}"' in workflow
-        assert "vars.US_STAGING_BASE_URL || vars.DASHBOARD_STAGING_BASE_URL" in workflow
+        assert "US_STAGING_BASE_URL" in workflow
+        assert "DASHBOARD_STAGING_BASE_URL" in workflow
         assert "dark-theme-preview-staging" not in workflow
 
 
@@ -500,7 +500,13 @@ def test_staging_e2e_does_not_retrigger_itself_from_deployment_status() -> None:
     assert "  deployment_status:" not in workflow
     assert "playwright install chromium" in workflow
     assert "playwright install --with-deps chromium" not in workflow
-    assert "group: domestic-staging-runtime" in workflow
+    assert "'domestic-staging-runtime' || 'qa-data-signal-production-e2e'" in workflow
+    assert "default: production" in workflow
+    assert 'surface "$QA_BROWSER_SURFACE"' in workflow
+    assert "QA_DASHBOARD_INVITE_CODE == ''" in workflow
+    for name in ("Start selected staging for browser QA", "Wait for staging data after the collector starts"):
+        assert f"name: {name}\n        if: inputs.target == 'staging'" in workflow
+    assert "${{ always() && inputs.target == 'staging' }}" in workflow
 
 
 def test_manual_staging_qa_starts_domestic_runtime_only_while_collecting_evidence() -> None:

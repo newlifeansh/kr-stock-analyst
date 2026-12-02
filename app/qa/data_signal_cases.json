@@ -620,7 +620,7 @@
         },
         "scheduled_live_qa": {
           "schedule": "read-only production dashboard and US only when US_MARKET_SERVICE_ENABLED is true",
-          "manual": "read-only production by default; explicit staging starts the isolated collector, waits for ready data, runs QA, and stops staging",
+          "manual": "live and browser QA default to production; explicit staging starts the isolated collector, waits for ready data, runs QA, and stops staging",
           "staging_readiness": "wait up to 1200 seconds for ready data and retain the readiness report even when the checks cannot start",
           "production_mutation": false
         },
@@ -643,7 +643,7 @@
         "종료 시 scale=0을 호출하지 않는다. 이는 지역 override 삭제이며 기본 replica가 다시 살아날 수 있다. 선택한 web·collector 배포만 직접 중지하고 실제 running=0을 확인한 뒤 DB를 중지한다.",
         "scale 설정 반영으로 중지 직후 새 배포가 나타나면 동일 스테이징 앱의 활성 배포만 최대 3회 중지하고 30초 동안 프로세스 0이 유지되는지 확인한다. 기한을 넘기면 DB를 유지하고 실패한다.",
         "기존 배포가 restart 불가하면 명시한 RAILWAY_RESUME_IMAGE_REF와 실제 source.image가 정확히 같은 불변 다이제스트인지 조회 검증한 뒤 그 이미지로만 재배포한다. 수동 스테이징 QA는 up 전에 web·collector의 동일 GHCR 다이제스트를 읽기 전용 pin으로 고정하며, 운영 parity는 승인된 image_ref를 사용한다. 태그·저장소 빌드·다른 이미지·누락·production 환경은 거부한다.",
-        "정기 live QA와 대상 미지정 수동 실행은 운영을 읽기 전용으로 점검한다. 미국은 서비스가 활성화된 경우에만 점검한다. 명시적으로 선택한 수동 live 스테이징과 스테이징 E2E는 해당 시장의 스테이징을 기동하고 데이터 준비를 확인한 후 검사·종료한다.",
+        "정기 live QA와 대상 미지정 live 및 브라우저 실행은 운영을 점검한다. 브라우저 검사는 기존 운영 검증용 인증을 사용한다. 미국은 서비스가 활성화된 경우에만 점검한다. 명시적으로 선택한 스테이징 검사만 해당 스테이징을 기동하고 데이터 준비를 확인한 후 검사·종료한다.",
         "기동 시 sfo와 us-west2가 함께 남은 픽스처는 설정값과 일치하는 관측 canonical region ID만 선택하고 나머지 지역 override를 제거한다. Railway가 기존 이름을 opaque ID로 교체한 단일 관측 지역은 그 ID로만 안전하게 해석하되, 여러 지역에서 설정값이 없으면 모호하므로 실패시킨다. CLI 응답의 타 지역 replica 잔존·잘못된 JSON을 실패시키고 확인된 프로세스 종료 후 DB를 중지한다. 운영 환경은 모든 명령 전에 거부한다."
       ],
       "expected": [
