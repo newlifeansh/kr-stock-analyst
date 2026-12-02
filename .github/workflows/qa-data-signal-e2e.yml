@@ -2,12 +2,18 @@ name: QA data-signal staging E2E
 
 on:
   workflow_dispatch:
+    inputs:
+      target:
+        description: "Check the running production dashboard or explicitly start isolated staging"
+        type: choice
+        options: [production, staging]
+        default: production
 
 permissions:
   contents: read
 
 concurrency:
-  group: domestic-staging-runtime
+  group: ${{ inputs.target == 'staging' && 'domestic-staging-runtime' || 'qa-data-signal-production-e2e' }}
   cancel-in-progress: false
 
 env:
@@ -21,9 +27,10 @@ jobs:
       fail-fast: false
       matrix:
         surface: ${{ fromJSON(vars.US_MARKET_SERVICE_ENABLED == 'true' && '["dashboard","us"]' || '["dashboard"]') }}
-    environment: staging
+    environment: ${{ inputs.target == 'staging' && 'staging' || 'production' }}
     env:
-      QA_BASE_URL: ${{ matrix.surface == 'us' && vars.US_STAGING_BASE_URL || vars.DASHBOARD_STAGING_BASE_URL }}
+      QA_BASE_URL: ${{ vars[inputs.target == 'staging' && (matrix.surface == 'us' && 'US_STAGING_BASE_URL' || 'DASHBOARD_STAGING_BASE_URL') || 'PRODUCTION_BASE_URL'] }}
+      QA_BROWSER_SURFACE: ${{ inputs.target != 'staging' && matrix.surface == 'us' && 'us-gateway' || matrix.surface }}
       QA_DASHBOARD_INVITE_CODE: ${{ secrets.DASHBOARD_INVITE_CODE }}
       QA_DASHBOARD_SHARE_ID: qa-automation
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
@@ -43,15 +50,31 @@ jobs:
         run: |
           pip install -e '.[qa,mcp]'
           playwright install chromium
-      - name: Install Railway CLI for selected staging
+      - name: Install Railway CLI for staging startup or invite lookup
+        if: inputs.target == 'staging' || env.QA_DASHBOARD_INVITE_CODE == ''
         run: npm install --global @railway/cli@5.45.7
+      - name: Resolve production invite code for browser verification
+        if: inputs.target != 'staging' && env.QA_DASHBOARD_INVITE_CODE == ''
+        env:
+          PRODUCTION_RAILWAY_PROJECT_ID: ${{ vars.PRODUCTION_RAILWAY_PROJECT_ID }}
+          PRODUCTION_RAILWAY_WEB_SERVICE: ${{ vars.PRODUCTION_RAILWAY_WEB_SERVICE }}
+        run: |
+          set -euo pipefail
+          invite_code="$(railway variable list --json \
+            --project "$PRODUCTION_RAILWAY_PROJECT_ID" --environment production \
+            --service "$PRODUCTION_RAILWAY_WEB_SERVICE" | jq -r '.DASHBOARD_INVITE_CODE // empty')"
+          test -n "$invite_code"
+          echo "::add-mask::$invite_code"
+          echo "QA_DASHBOARD_INVITE_CODE=$invite_code" >> "$GITHUB_ENV"
       - name: Start selected staging for browser QA
+        if: inputs.target == 'staging'
         run: |
           RAILWAY_RESUME_IMAGE_REF="$(./scripts/railway_staging_runtime.sh pin)"
           export RAILWAY_RESUME_IMAGE_REF
           test -n "$RAILWAY_RESUME_IMAGE_REF"
           ./scripts/railway_staging_runtime.sh up
       - name: Wait for staging data after the collector starts
+        if: inputs.target == 'staging'
         run: >-
           python -m app.qa.release_data_readiness
           --surface "${{ matrix.surface }}"
@@ -64,8 +87,9 @@ jobs:
           set +e
           analyst qa data-signal \
             --mode e2e \
-            --surface "${{ matrix.surface }}" \
+            --surface "$QA_BROWSER_SURFACE" \
             --base-url "$QA_BASE_URL" \
+            --timeout 45 \
             --output artifacts/qa-data-signal/e2e.json \
             --artifact-dir artifacts/qa-data-signal/screenshots
           qa_exit=$?
@@ -89,7 +113,7 @@ jobs:
           retention-days: 30
 
   shutdown_staging:
-    if: ${{ always() }}
+    if: ${{ always() && inputs.target == 'staging' }}
     needs: e2e
     runs-on: ubuntu-latest
     timeout-minutes: 15
