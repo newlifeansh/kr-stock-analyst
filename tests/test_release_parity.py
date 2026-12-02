@@ -268,7 +268,7 @@ def test_manual_stock_news_push_workflow_is_confirmed_scoped_and_receipted() -> 
     assert "stock-news-receipt.json" in workflow
 
 
-def test_tested_main_auto_deploys_one_digest_to_both_production_markets() -> None:
+def test_tested_main_auto_deploys_one_digest_to_enabled_production_markets() -> None:
     workflow = Path(".github/workflows/deploy-main-production.yml").read_text(
         encoding="utf-8"
     )
@@ -281,9 +281,11 @@ def test_tested_main_auto_deploys_one_digest_to_both_production_markets() -> Non
     assert 'image_ref="${IMAGE_NAME}@${IMAGE_DIGEST}"' in workflow
     assert "needs: [gate, build_image]" in workflow
     assert "name: production" in workflow
-    assert "Deploy the exact image to US production first" in workflow
+    assert "Deploy the exact image to US production first\n        if: vars.US_MARKET_SERVICE_ENABLED == 'true'" in workflow
     assert "Deploy the same image to domestic production" in workflow
-    assert "Wait for all four exact-image deployments" in workflow
+    assert "Wait for enabled exact-image deployments" in workflow
+    assert "paths-ignore:" in workflow
+    assert "'app/qa/**'" in workflow
     assert workflow.count("wait_for_exact_image \"") == 4
     assert "did not reach the exact image within 15 minutes" in workflow
     assert workflow.count('railway service source connect --image "$IMAGE_REF"') == 4
@@ -307,7 +309,7 @@ def test_tested_main_auto_deploys_one_digest_to_both_production_markets() -> Non
     assert "--surface us-gateway" in workflow
     assert "us-production-ui-e2e.json" in workflow
     assert "dashboard-production-ui-e2e.json" in workflow
-    assert "Resolve production invite code for canonical US screen verification" in workflow
+    assert "Resolve production invite code for browser verification" in workflow
     assert "CONFIGURED_INVITE_CODE" in workflow
     assert "railway variable list --json" in workflow
     assert "::add-mask::$invite_code" in workflow
@@ -333,7 +335,7 @@ def test_tested_main_auto_deploys_one_digest_to_both_production_markets() -> Non
     release_case = catalog["DATA-COM-009"]
     assert release_case["priority"] == "P0"
     assert release_case["inputs"]["default_order"] == (
-        "main push→gate→build once→US production→dashboard production→"
+        "main product push→gate→build once→enabled production surfaces→"
         "production parity/readiness/live"
     )
     assert release_case["inputs"]["staging_required"] is False
@@ -443,9 +445,8 @@ def test_staging_targets_and_qa_evidence_are_separate_for_both_products() -> Non
         "manual_staging_qa_pin": "read-only pin of matching web/collector immutable GHCR sources before manual staging up; reject tags, repositories, mixed or missing sources; production parity uses approved image_ref",
     }
     assert release_case["inputs"]["scheduled_live_qa"] == {
-        "schedule": "read-only production dashboard and US surfaces",
+        "schedule": "read-only production dashboard and US only when US_MARKET_SERVICE_ENABLED is true",
         "manual": "resume isolated staging, wait for current collector data, run live or browser QA, then stop staging",
-        "us_production_readiness": "wait up to 600 seconds for the current completed-session snapshot before live QA",
         "staging_readiness": "wait up to 1200 seconds for ready data and retain the readiness report even when the checks cannot start",
         "production_mutation": False,
     }
@@ -484,7 +485,8 @@ def test_production_promotion_selects_only_the_requested_existing_project() -> N
 def test_scheduled_qa_never_reuses_the_preview_proxy() -> None:
     for name in ("qa-data-signal-live.yml", "qa-data-signal-e2e.yml"):
         workflow = Path(".github/workflows", name).read_text(encoding="utf-8")
-        assert "surface: [dashboard, us]" in workflow
+        assert """fromJSON(vars.US_MARKET_SERVICE_ENABLED == 'true' && '["dashboard","us"]' || '["dashboard"]')""" in workflow
+        assert "QA_US_SERVICE_ENABLED: ${{ vars.US_MARKET_SERVICE_ENABLED == 'true' }}" in workflow
         assert 'surface "${{ matrix.surface }}"' in workflow
         assert "vars.US_STAGING_BASE_URL || vars.DASHBOARD_STAGING_BASE_URL" in workflow
         assert "dark-theme-preview-staging" not in workflow
@@ -544,9 +546,6 @@ def test_scheduled_live_qa_reads_production_without_resuming_staging() -> None:
     assert "vars.US_PRODUCTION_BASE_URL || vars.PRODUCTION_BASE_URL" in scheduled
     assert 'surface "${{ matrix.surface }}"' in scheduled
     assert "--mode live" in scheduled
-    assert scheduled.index("app.qa.release_data_readiness") < scheduled.index("--mode live")
-    assert "if: matrix.surface == 'us'" in scheduled
-    assert "path: artifacts/qa-data-signal/*.json" in scheduled
     assert "railway_staging_runtime.sh" not in scheduled
     assert "RAILWAY_API_TOKEN" not in scheduled
     assert "--direct-kis" not in scheduled

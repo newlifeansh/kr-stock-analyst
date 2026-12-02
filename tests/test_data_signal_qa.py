@@ -3328,6 +3328,35 @@ def test_domestic_live_skips_us_snapshot_when_collector_disabled(monkeypatch) ->
         assert by_id[case_id]["evidence"]["us_market_enabled"] is False
 
 
+def test_domestic_live_continues_all_domestic_checks_when_us_service_is_off(monkeypatch) -> None:
+    from app.qa import runner
+
+    us_requests = []
+
+    class DomesticOnlyApi(FakeReadOnlyApi):
+        def get(self, path: str, **params: object):
+            if path.startswith("/us") or (path == "/push/config" and params.get("market_scope") == "us"):
+                us_requests.append(path)
+            return super().get(path, **params)
+
+        def get_text(self, path: str, **params: object):
+            if path.startswith("/us"):
+                us_requests.append(path)
+            return super().get_text(path, **params)
+
+    monkeypatch.setenv("QA_US_SERVICE_ENABLED", "false")
+    monkeypatch.setattr(runner, "ReadOnlyApi", DomesticOnlyApi)
+    monkeypatch.setattr(runner, "_public_websocket_check", lambda *args, **kwargs: None)
+    report = run_data_signal_qa(mode="live", surface="dashboard", base_url="https://fixture-staging.test")
+    by_id = {item["id"]: item for item in report["checks"]}
+
+    assert us_requests == []
+    for case_id in ("DATA-COM-006", "DATA-GLOBAL-002", "SIG-US-VERSION-001"):
+        assert by_id[case_id]["status"] == "skip"
+    for case_id in ("SIG-UI-025", "SIG-UI-026", "SIG-PUSH-COMMUNITY-002"):
+        assert by_id[case_id]["status"] == "pass"
+
+
 @pytest.mark.qa_live
 def test_live_us_contract_accepts_confirmed_model_lifecycle_items(monkeypatch) -> None:
     """Live QA must distinguish model holds/exits from preliminary entries."""

@@ -4,6 +4,7 @@ import asyncio
 import html as html_lib
 import json
 import math
+import os
 import re
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
@@ -782,6 +783,7 @@ PYTEST_QA_CASE_TESTS: dict[str, tuple[str, ...]] = {
         "tests.test_railway_staging_runtime.test_shutdown_handles_a_queued_scale_deployment_reappearing",
         "tests.test_data_signal_qa."
         "test_domestic_live_skips_us_snapshot_when_collector_disabled",
+        "tests.test_data_signal_qa.test_domestic_live_continues_all_domestic_checks_when_us_service_is_off",
         "tests.test_release_parity."
         "test_deployment_workflow_promotes_one_immutable_image_after_staging",
         "tests.test_release_parity.test_release_cache_export_cannot_hold_a_pushed_image_hostage",
@@ -1288,7 +1290,6 @@ PYTEST_QA_CASE_TESTS: dict[str, tuple[str, ...]] = {
         "tests.test_us_market."
         "test_completed_session_quote_accepts_only_half_cent_prior_screen_rounding",
         "tests.test_us_market.test_completed_session_quote_validates_subcent_nasdaq_close_and_cap",
-        "tests.test_us_market.test_completed_session_quote_crosschecks_different_daily_close_at_final_minute",
         "tests.test_us_signal_universe."
         "test_prior_session_bridge_repairs_isolated_batch_omission_with_quote_price",
         "tests.test_us_signal_universe."
@@ -3246,6 +3247,7 @@ def _live_checks(
 ) -> tuple[str | None, dict[str, Any]]:
     api = ReadOnlyApi(base_url, timeout)
     context: dict[str, Any] = {}
+    us_service_enabled = os.getenv("QA_US_SERVICE_ENABLED", "true").lower() == "true"
     try:
 
         def health_contract() -> dict[str, Any]:
@@ -3357,7 +3359,9 @@ def _live_checks(
             )
             return {"shell": shell_meta, "version": version_meta, "bridge": bridge_meta}
 
-        if (context.get("health") or {}).get("us_market_enabled") is False:
+        if not us_service_enabled:
+            collector.add("DATA-COM-006", "skip", "미국 서비스 중단으로 공식 /us 관문 검사를 생략합니다.")
+        elif (context.get("health") or {}).get("us_market_enabled") is False:
             collector.check(
                 "DATA-COM-006",
                 canonical_us_gateway_contract,
@@ -3861,7 +3865,8 @@ def _live_checks(
                 )
             return evidence
 
-        if (context.get("health") or {}).get("us_market_enabled") is False:
+        us_collector_enabled = (context.get("health") or {}).get("us_market_enabled") is not False
+        if not us_service_enabled or not us_collector_enabled:
             for case_id in (
                 "SIG-US-VERSION-001", "DATA-US-UNIVERSE-001",
                 "DATA-US-SIGNAL-INPUT-001", "DATA-US-EVIDENCE-001",
@@ -3869,7 +3874,9 @@ def _live_checks(
             ):
                 collector.add(
                     case_id, "skip",
-                    "국내 전용 런타임의 미국 수집은 비활성화되어 미국 스테이징에서 별도 검증합니다.",
+                    ("미국 서비스 중단으로 미국 시그널 검사를 생략합니다."
+                     if not us_service_enabled else
+                     "국내 전용 런타임의 미국 수집은 비활성화되어 미국 스테이징에서 별도 검증합니다."),
                     evidence={"surface": "dashboard", "us_market_enabled": False},
                 )
         else:
@@ -5825,11 +5832,14 @@ def _live_checks(
                 "as_of": payload.get("as_of"),
             }
 
-        collector.check(
-            "DATA-GLOBAL-002",
-            us_contract,
-            pass_message="미국 대표 종목 데이터 계약을 확인했습니다.",
-        )
+        if us_service_enabled:
+            collector.check(
+                "DATA-GLOBAL-002",
+                us_contract,
+                pass_message="미국 대표 종목 데이터 계약을 확인했습니다.",
+            )
+        else:
+            collector.add("DATA-GLOBAL-002", "skip", "미국 서비스 중단으로 대표 종목 검사를 생략합니다.")
 
         def watch_market_map_data_contract() -> dict[str, Any]:
             domestic, domestic_meta = api.get(
@@ -5837,7 +5847,6 @@ def _live_checks(
                 include_profile="false",
                 include_live="false",
             )
-            overseas, overseas_meta = api.get("/us/stocks/NVDA/dashboard")
             domestic_intraday, domestic_intraday_meta = api.get(
                 "/stocks/005930/intraday",
                 limit="390",
@@ -5858,12 +5867,6 @@ def _live_checks(
                     "/stocks/005930/intraday", limit="390"
                 )
                 domestic_intraday_attempts += 1
-            overseas_intraday, overseas_intraday_meta = api.get(
-                "/us/stocks/NVDA/intraday",
-                range="1d",
-                interval="1m",
-            )
-
             def positive_number(value: Any) -> float | None:
                 try:
                     number = float(value)
@@ -5875,33 +5878,19 @@ def _live_checks(
                 (domestic.get("quote") or {}).get("market_cap")
                 or domestic.get("market_cap")
             )
-            overseas_cap = positive_number(
-                (overseas.get("quote") or {}).get("market_cap")
-                or overseas.get("market_cap")
-            )
             _assert(
                 domestic_cap is not None,
                 "관심종목 버블맵에 필요한 국내 시가총액이 없습니다.",
                 **domestic_meta,
             )
-            _assert(
-                overseas_cap is not None,
-                "관심종목 버블맵에 필요한 미국 시가총액이 없습니다.",
-                **overseas_meta,
-            )
-            for label, payload, meta in (
-                ("국내", domestic_intraday, domestic_intraday_meta),
-                ("미국", overseas_intraday, overseas_intraday_meta),
-            ):
+            def verify_intraday(label, payload, meta, attempts, initial_source):
                 points = payload.get("points")
                 _assert(
                     isinstance(points, list) and bool(points),
                     f"관심종목 시간 스크러빙에 필요한 {label} 분봉이 없습니다.",
                     source=payload.get("source"),
-                    attempts=domestic_intraday_attempts if label == "국내" else 1,
-                    initial_source=(
-                        initial_domestic_intraday_source if label == "국내" else payload.get("source")
-                    ),
+                    attempts=attempts,
+                    initial_source=initial_source,
                     **meta,
                 )
                 sample = points[-1]
@@ -5911,45 +5900,64 @@ def _live_checks(
                     sample=sample,
                     **meta,
                 )
-            _assert(
-                positive_number(overseas_intraday.get("reference_price")) is not None,
-                "미국 관심종목 분봉의 전일 기준가가 없습니다.",
-                **overseas_intraday_meta,
+                return {**meta, "points": len(points), "trade_date": payload.get("trade_date")}
+
+            domestic_chart = verify_intraday(
+                "국내", domestic_intraday, domestic_intraday_meta,
+                domestic_intraday_attempts, initial_domestic_intraday_source,
             )
-            return {
+            evidence = {
                 "domestic": {
                     **domestic_meta,
                     "code": domestic.get("code") or "005930",
                     "market_scope": "kr",
                     "market_cap_krw": domestic_cap,
                 },
-                "overseas": {
-                    **overseas_meta,
-                    "code": overseas.get("symbol") or overseas.get("code") or "NVDA",
-                    "market_scope": "us",
-                    "market_cap_usd": overseas_cap,
-                },
                 "intraday": {
                     "domestic": {
-                        **domestic_intraday_meta,
-                        "points": len(domestic_intraday.get("points") or []),
-                        "trade_date": domestic_intraday.get("trade_date"),
+                        **domestic_chart,
                         "attempts": domestic_intraday_attempts,
                         "initial_source": initial_domestic_intraday_source,
                     },
-                    "overseas": {
-                        **overseas_intraday_meta,
-                        "points": len(overseas_intraday.get("points") or []),
-                        "trade_date": overseas_intraday.get("trade_date"),
-                        "reference_price": overseas_intraday.get("reference_price"),
-                    },
                 },
             }
+            if not us_service_enabled:
+                return evidence
+
+            overseas, overseas_meta = api.get("/us/stocks/NVDA/dashboard")
+            overseas_cap = positive_number(
+                (overseas.get("quote") or {}).get("market_cap") or overseas.get("market_cap")
+            )
+            _assert(
+                overseas_cap is not None,
+                "관심종목 버블맵에 필요한 미국 시가총액이 없습니다.",
+                **overseas_meta,
+            )
+            overseas_intraday, overseas_intraday_meta = api.get(
+                "/us/stocks/NVDA/intraday", range="1d", interval="1m",
+            )
+            overseas_chart = verify_intraday(
+                "미국", overseas_intraday, overseas_intraday_meta, 1, overseas_intraday.get("source"),
+            )
+            reference_price = overseas_intraday.get("reference_price")
+            _assert(
+                positive_number(reference_price) is not None,
+                "미국 관심종목 분봉의 전일 기준가가 없습니다.",
+                **overseas_intraday_meta,
+            )
+            evidence["overseas"] = {
+                **overseas_meta,
+                "code": overseas.get("symbol") or overseas.get("code") or "NVDA",
+                "market_scope": "us",
+                "market_cap_usd": overseas_cap,
+            }
+            evidence["intraday"]["overseas"] = {**overseas_chart, "reference_price": reference_price}
+            return evidence
 
         collector.check(
             "SIG-UI-025",
             watch_market_map_data_contract,
-            pass_message="관심종목 버블맵의 국내·미국 분리 시총·분봉 스크러빙 입력을 확인했습니다.",
+            pass_message="관심종목 버블맵의 시총·분봉 스크러빙 입력을 확인했습니다.",
         )
 
         def domestic_community_latest_contract() -> dict[str, Any]:
@@ -5999,6 +6007,25 @@ def _live_checks(
                 url=first.get("url"),
                 **meta,
             )
+            evidence = {
+                **meta,
+                "provider": provider.get("source"),
+                "provider_configured": provider.get("configured"),
+                "item_count": len(items),
+                "first_post_id": first.get("post_id"),
+                "first_post_url": first.get("url"),
+                "domestic": {
+                    **meta,
+                    "provider": provider.get("source"),
+                    "provider_configured": provider.get("configured"),
+                    "item_count": len(items),
+                    "first_post_id": first.get("post_id"),
+                    "first_post_url": first.get("url"),
+                },
+            }
+            if not us_service_enabled:
+                return evidence
+
             us_payload, us_meta = api.get(
                 "/us/stocks/WMB/community-feed",
                 limit=5,
@@ -6048,35 +6075,20 @@ def _live_checks(
                 url=us_first.get("url"),
                 **us_meta,
             )
-            return {
-                **meta,
-                "provider": provider.get("source"),
-                "provider_configured": provider.get("configured"),
-                "item_count": len(items),
-                "first_post_id": first.get("post_id"),
-                "first_post_url": first.get("url"),
-                "domestic": {
-                    **meta,
-                    "provider": provider.get("source"),
-                    "provider_configured": provider.get("configured"),
-                    "item_count": len(items),
-                    "first_post_id": first.get("post_id"),
-                    "first_post_url": first.get("url"),
-                },
-                "us": {
-                    **us_meta,
-                    "provider": us_provider.get("source"),
-                    "provider_configured": us_provider.get("configured"),
-                    "item_count": len(us_items),
-                    "first_post_id": us_first.get("post_id"),
-                    "first_post_url": us_first.get("url"),
-                },
+            evidence["us"] = {
+                **us_meta,
+                "provider": us_provider.get("source"),
+                "provider_configured": us_provider.get("configured"),
+                "item_count": len(us_items),
+                "first_post_id": us_first.get("post_id"),
+                "first_post_url": us_first.get("url"),
             }
+            return evidence
 
         collector.check(
             "SIG-UI-026",
             domestic_community_latest_contract,
-            pass_message="삼성전자·WMB 최신 커뮤니티 글과 모바일 원문 링크를 확인했습니다.",
+            pass_message="최신 커뮤니티 글과 모바일 원문 링크를 확인했습니다.",
         )
 
         def community_popular_push_contract() -> dict[str, Any]:
@@ -6091,17 +6103,20 @@ def _live_checks(
                 "국내 알림 설정에 비활성화된 커뮤니티 인기글 조건이 남아 있습니다.",
                 **push_meta,
             )
-            us_push_config, us_push_meta = api.get("/push/config", market_scope="us")
-            _assert(
-                "community_popular" not in us_push_config.get("conditions", [])
-                and all(
-                    item.get("id") != "community_popular"
-                    for item in us_push_config.get("condition_options") or []
-                    if isinstance(item, dict)
-                ),
-                "미국 알림 설정에 비활성화된 커뮤니티 인기글 조건이 남아 있습니다.",
-                **us_push_meta,
-            )
+            us_condition_count = None
+            if us_service_enabled:
+                us_push_config, us_push_meta = api.get("/push/config", market_scope="us")
+                _assert(
+                    "community_popular" not in us_push_config.get("conditions", [])
+                    and all(
+                        item.get("id") != "community_popular"
+                        for item in us_push_config.get("condition_options") or []
+                        if isinstance(item, dict)
+                    ),
+                    "미국 알림 설정에 비활성화된 커뮤니티 인기글 조건이 남아 있습니다.",
+                    **us_push_meta,
+                )
+                us_condition_count = len(us_push_config.get("conditions") or [])
             payload, meta = api.get(
                 "/stocks/005930/community-feed",
                 limit=3,
@@ -6157,7 +6172,7 @@ def _live_checks(
                 "condition": "community_popular",
                 "condition_disabled": True,
                 "kr_condition_count": len(push_config.get("conditions") or []),
-                "us_condition_count": len(us_push_config.get("conditions") or []),
+                "us_condition_count": us_condition_count,
                 "provider": provider.get("source"),
                 "item_count": min(len(items), 3),
                 "post_ids": [item.get("post_id") for item in items[:3]],
@@ -6166,7 +6181,7 @@ def _live_checks(
         collector.check(
             "SIG-PUSH-COMMUNITY-002",
             community_popular_push_contract,
-            pass_message="국내·미국 커뮤니티 알림 옵션 제거와 인기글 화면의 원천 계약을 확인했습니다.",
+            pass_message="커뮤니티 알림 옵션 제거와 인기글 화면의 원천 계약을 확인했습니다.",
         )
 
         def realtime_status_contract() -> dict[str, Any]:

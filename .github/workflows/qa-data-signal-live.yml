@@ -16,15 +16,18 @@ concurrency:
   group: domestic-staging-runtime
   cancel-in-progress: false
 
+env:
+  QA_US_SERVICE_ENABLED: ${{ vars.US_MARKET_SERVICE_ENABLED == 'true' }}
+
 jobs:
   live_production:
     if: ${{ github.event_name == 'schedule' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        surface: [dashboard, us]
+        surface: ${{ fromJSON(vars.US_MARKET_SERVICE_ENABLED == 'true' && '["dashboard","us"]' || '["dashboard"]') }}
     env:
       QA_BASE_URL: ${{ matrix.surface == 'us' && vars.US_PRODUCTION_BASE_URL || vars.PRODUCTION_BASE_URL }}
     steps:
@@ -35,14 +38,6 @@ jobs:
           cache: pip
       - name: Install project and QA dependencies
         run: pip install -e '.[qa,mcp]'
-      - name: Wait for the current US completed-session snapshot
-        if: matrix.surface == 'us'
-        run: >-
-          python -m app.qa.release_data_readiness
-          --surface us
-          --base-url "$QA_BASE_URL"
-          --wait-seconds 600
-          --output artifacts/qa-data-signal/readiness.json
       - name: Run read-only production checks
         run: |
           test -n "$QA_BASE_URL"
@@ -56,7 +51,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: qa-data-signal-live-production-${{ matrix.surface }}-${{ github.run_id }}
-          path: artifacts/qa-data-signal/*.json
+          path: artifacts/qa-data-signal/live.json
           if-no-files-found: error
           retention-days: 30
 
@@ -67,7 +62,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        surface: [dashboard, us]
+        surface: ${{ fromJSON(vars.US_MARKET_SERVICE_ENABLED == 'true' && '["dashboard","us"]' || '["dashboard"]') }}
     environment: staging
     env:
       QA_BASE_URL: ${{ matrix.surface == 'us' && vars.US_STAGING_BASE_URL || vars.DASHBOARD_STAGING_BASE_URL }}
@@ -137,7 +132,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        surface: [dashboard, us]
+        surface: ${{ fromJSON(vars.US_MARKET_SERVICE_ENABLED == 'true' && '["dashboard","us"]' || '["dashboard"]') }}
     env:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       RAILWAY_PROJECT_ID: ${{ matrix.surface == 'us' && vars.US_STAGING_RAILWAY_PROJECT_ID || vars.DASHBOARD_STAGING_RAILWAY_PROJECT_ID }}

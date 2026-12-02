@@ -1,9 +1,16 @@
-name: Deploy tested main to both production markets
+name: Deploy tested main to enabled production markets
 
 on:
   push:
     branches:
       - main
+    paths-ignore:
+      - '.github/workflows/deploy-main-production.yml'
+      - '.github/workflows/qa-data-signal-*.yml'
+      - 'AGENTS.md'
+      - 'app/qa/**'
+      - 'docs/qa/**'
+      - 'tests/**'
   workflow_dispatch:
 
 permissions:
@@ -15,6 +22,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  QA_US_SERVICE_ENABLED: ${{ vars.US_MARKET_SERVICE_ENABLED == 'true' }}
   IMAGE_NAME: ghcr.io/${{ github.repository }}
   PRODUCTION_RAILWAY_PROJECT_ID: ${{ vars.PRODUCTION_RAILWAY_PROJECT_ID }}
   PRODUCTION_RAILWAY_WEB_SERVICE: ${{ vars.PRODUCTION_RAILWAY_WEB_SERVICE }}
@@ -116,7 +124,8 @@ jobs:
             --arg source_sha "${{ github.sha }}" \
             --arg image_ref "$image_ref" \
             --arg image_digest "$IMAGE_DIGEST" \
-            '{candidate_version:$version,source_sha:$source_sha,image_ref:$image_ref,image_digest:$image_digest,target_surfaces:["us","dashboard"],promotion_state:"tested-main"}' \
+            --argjson us_service_enabled "$QA_US_SERVICE_ENABLED" \
+            '{candidate_version:$version,source_sha:$source_sha,image_ref:$image_ref,image_digest:$image_digest,target_surfaces:(if $us_service_enabled then ["us","dashboard"] else ["dashboard"] end),promotion_state:"tested-main"}' \
             > artifacts/qa-data-signal/release-candidate/candidate.json
       - name: Upload immutable release identity
         uses: actions/upload-artifact@v4
@@ -139,45 +148,51 @@ jobs:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       IMAGE_REF: ${{ needs.build_image.outputs.image_ref }}
     steps:
-      - name: Validate both production targets and immutable image
+      - name: Validate enabled production targets and immutable image
         run: |
           set -euo pipefail
           for value in "$RAILWAY_API_TOKEN" \
             "$PRODUCTION_RAILWAY_PROJECT_ID" "$PRODUCTION_RAILWAY_WEB_SERVICE" \
-            "$PRODUCTION_RAILWAY_COLLECTOR_SERVICE" "$PRODUCTION_BASE_URL" \
-            "$US_PRODUCTION_RAILWAY_PROJECT_ID" "$US_PRODUCTION_RAILWAY_WEB_SERVICE" \
-            "$US_PRODUCTION_RAILWAY_COLLECTOR_SERVICE" "$US_PRODUCTION_BASE_URL"; do
+            "$PRODUCTION_RAILWAY_COLLECTOR_SERVICE" "$PRODUCTION_BASE_URL"; do
             test -n "$value"
           done
-          test "$US_PRODUCTION_RAILWAY_PROJECT_ID" != "$PRODUCTION_RAILWAY_PROJECT_ID"
-          test "$US_PRODUCTION_BASE_URL" != "$PRODUCTION_BASE_URL"
+          if [[ "$QA_US_SERVICE_ENABLED" == "true" ]]; then
+            for value in "$US_PRODUCTION_RAILWAY_PROJECT_ID" "$US_PRODUCTION_RAILWAY_WEB_SERVICE" \
+              "$US_PRODUCTION_RAILWAY_COLLECTOR_SERVICE" "$US_PRODUCTION_BASE_URL"; do
+              test -n "$value"
+            done
+            test "$US_PRODUCTION_RAILWAY_PROJECT_ID" != "$PRODUCTION_RAILWAY_PROJECT_ID"
+            test "$US_PRODUCTION_BASE_URL" != "$PRODUCTION_BASE_URL"
+          fi
           [[ "$IMAGE_REF" =~ ^ghcr\.io/.+@sha256:[0-9a-f]{64}$ ]]
       - name: Install Railway CLI
         run: npm install --global @railway/cli@5.45.7
       - name: Keep production web and collector roles isolated
         run: |
           set -euo pipefail
-          railway variable set "PROCESS_ROLE=web" --skip-deploys --json \
-            --project "$US_PRODUCTION_RAILWAY_PROJECT_ID" --environment production \
-            --service "$US_PRODUCTION_RAILWAY_WEB_SERVICE"
-          railway variable set "STOCK_AI_PROVIDER=rules" --skip-deploys --json \
-            --project "$US_PRODUCTION_RAILWAY_PROJECT_ID" --environment production \
-            --service "$US_PRODUCTION_RAILWAY_WEB_SERVICE"
-          railway variable set "PROCESS_ROLE=collector" --skip-deploys --json \
-            --project "$US_PRODUCTION_RAILWAY_PROJECT_ID" --environment production \
-            --service "$US_PRODUCTION_RAILWAY_COLLECTOR_SERVICE"
-          railway variable set "STOCK_AI_PROVIDER=rules" --skip-deploys --json \
-            --project "$US_PRODUCTION_RAILWAY_PROJECT_ID" --environment production \
-            --service "$US_PRODUCTION_RAILWAY_COLLECTOR_SERVICE"
-          railway variable set "MAINTENANCE_SUBPROCESS_ENABLED=true" --skip-deploys --json \
-            --project "$US_PRODUCTION_RAILWAY_PROJECT_ID" --environment production \
-            --service "$US_PRODUCTION_RAILWAY_COLLECTOR_SERVICE"
-          railway variable set "US_MARKET_ENABLED=true" --skip-deploys --json \
-            --project "$US_PRODUCTION_RAILWAY_PROJECT_ID" --environment production \
-            --service "$US_PRODUCTION_RAILWAY_WEB_SERVICE"
-          railway variable set "US_MARKET_ENABLED=true" --skip-deploys --json \
-            --project "$US_PRODUCTION_RAILWAY_PROJECT_ID" --environment production \
-            --service "$US_PRODUCTION_RAILWAY_COLLECTOR_SERVICE"
+          if [[ "$QA_US_SERVICE_ENABLED" == "true" ]]; then
+            railway variable set "PROCESS_ROLE=web" --skip-deploys --json \
+              --project "$US_PRODUCTION_RAILWAY_PROJECT_ID" --environment production \
+              --service "$US_PRODUCTION_RAILWAY_WEB_SERVICE"
+            railway variable set "STOCK_AI_PROVIDER=rules" --skip-deploys --json \
+              --project "$US_PRODUCTION_RAILWAY_PROJECT_ID" --environment production \
+              --service "$US_PRODUCTION_RAILWAY_WEB_SERVICE"
+            railway variable set "PROCESS_ROLE=collector" --skip-deploys --json \
+              --project "$US_PRODUCTION_RAILWAY_PROJECT_ID" --environment production \
+              --service "$US_PRODUCTION_RAILWAY_COLLECTOR_SERVICE"
+            railway variable set "STOCK_AI_PROVIDER=rules" --skip-deploys --json \
+              --project "$US_PRODUCTION_RAILWAY_PROJECT_ID" --environment production \
+              --service "$US_PRODUCTION_RAILWAY_COLLECTOR_SERVICE"
+            railway variable set "MAINTENANCE_SUBPROCESS_ENABLED=true" --skip-deploys --json \
+              --project "$US_PRODUCTION_RAILWAY_PROJECT_ID" --environment production \
+              --service "$US_PRODUCTION_RAILWAY_COLLECTOR_SERVICE"
+            railway variable set "US_MARKET_ENABLED=true" --skip-deploys --json \
+              --project "$US_PRODUCTION_RAILWAY_PROJECT_ID" --environment production \
+              --service "$US_PRODUCTION_RAILWAY_WEB_SERVICE"
+            railway variable set "US_MARKET_ENABLED=true" --skip-deploys --json \
+              --project "$US_PRODUCTION_RAILWAY_PROJECT_ID" --environment production \
+              --service "$US_PRODUCTION_RAILWAY_COLLECTOR_SERVICE"
+          fi
           railway variable set "PROCESS_ROLE=web" --skip-deploys --json \
             --project "$PRODUCTION_RAILWAY_PROJECT_ID" --environment production \
             --service "$PRODUCTION_RAILWAY_WEB_SERVICE"
@@ -194,6 +209,7 @@ jobs:
             --project "$PRODUCTION_RAILWAY_PROJECT_ID" --environment production \
             --service "$PRODUCTION_RAILWAY_COLLECTOR_SERVICE"
       - name: Deploy the exact image to US production first
+        if: vars.US_MARKET_SERVICE_ENABLED == 'true'
         run: |
           set -euo pipefail
           railway service source connect --image "$IMAGE_REF" --json \
@@ -211,7 +227,7 @@ jobs:
           railway service source connect --image "$IMAGE_REF" --json \
             --project "$PRODUCTION_RAILWAY_PROJECT_ID" --environment production \
             --service "$PRODUCTION_RAILWAY_COLLECTOR_SERVICE"
-      - name: Wait for all four exact-image deployments
+      - name: Wait for enabled exact-image deployments
         run: |
           set -euo pipefail
           wait_for_exact_image() {
@@ -236,8 +252,10 @@ jobs:
             echo "$label did not reach the exact image within 15 minutes" >&2
             return 1
           }
-          wait_for_exact_image "$US_PRODUCTION_RAILWAY_PROJECT_ID" "$US_PRODUCTION_RAILWAY_WEB_SERVICE" "US web"
-          wait_for_exact_image "$US_PRODUCTION_RAILWAY_PROJECT_ID" "$US_PRODUCTION_RAILWAY_COLLECTOR_SERVICE" "US collector"
+          if [[ "$QA_US_SERVICE_ENABLED" == "true" ]]; then
+            wait_for_exact_image "$US_PRODUCTION_RAILWAY_PROJECT_ID" "$US_PRODUCTION_RAILWAY_WEB_SERVICE" "US web"
+            wait_for_exact_image "$US_PRODUCTION_RAILWAY_PROJECT_ID" "$US_PRODUCTION_RAILWAY_COLLECTOR_SERVICE" "US collector"
+          fi
           wait_for_exact_image "$PRODUCTION_RAILWAY_PROJECT_ID" "$PRODUCTION_RAILWAY_WEB_SERVICE" "domestic web"
           wait_for_exact_image "$PRODUCTION_RAILWAY_PROJECT_ID" "$PRODUCTION_RAILWAY_COLLECTOR_SERVICE" "domestic collector"
       - name: Record completed production deployment time
@@ -273,6 +291,7 @@ jobs:
           --output artifacts/qa-data-signal/dashboard-production-parity.json
       - id: us_parity
         name: Verify US production version and asset hashes
+        if: vars.US_MARKET_SERVICE_ENABLED == 'true'
         continue-on-error: true
         run: >-
           analyst qa release-parity
@@ -293,6 +312,7 @@ jobs:
           --output artifacts/qa-data-signal/dashboard-production-data-readiness.json
       - id: us_readiness
         name: Wait for current US production data
+        if: vars.US_MARKET_SERVICE_ENABLED == 'true'
         continue-on-error: true
         run: >-
           python -m app.qa.release_data_readiness
@@ -311,6 +331,7 @@ jobs:
           --output artifacts/qa-data-signal/dashboard-production-live.json
       - id: us_live
         name: Run US production read-only checks
+        if: vars.US_MARKET_SERVICE_ENABLED == 'true'
         continue-on-error: true
         run: >-
           analyst qa data-signal
@@ -318,7 +339,7 @@ jobs:
           --surface us
           --base-url "$US_PRODUCTION_BASE_URL"
           --output artifacts/qa-data-signal/us-production-live.json
-      - name: Resolve production invite code for canonical US screen verification
+      - name: Resolve production invite code for browser verification
         env:
           RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
           CONFIGURED_INVITE_CODE: ${{ secrets.DASHBOARD_INVITE_CODE }}
@@ -336,10 +357,11 @@ jobs:
           echo "::add-mask::$invite_code"
           echo "QA_DASHBOARD_INVITE_CODE=$invite_code" >> "$GITHUB_ENV"
           unset invite_code
-      - name: Install Chromium for canonical US screen verification
+      - name: Install Chromium for browser verification
         run: playwright install chromium
       - id: us_ui_e2e
         name: Verify current US screen through the canonical gateway
+        if: vars.US_MARKET_SERVICE_ENABLED == 'true'
         continue-on-error: true
         env:
           QA_DASHBOARD_SHARE_ID: qa-automation
@@ -408,16 +430,18 @@ jobs:
         if: always()
         run: |
           test "${{ steps.dashboard_parity.outcome }}" = "success"
-          test "${{ steps.us_parity.outcome }}" = "success"
           test "${{ steps.dashboard_readiness.outcome }}" = "success"
-          test "${{ steps.us_readiness.outcome }}" = "success"
-          test "${{ steps.us_ui_e2e.outcome }}" = "success"
           test "${{ steps.dashboard_ui_e2e.outcome }}" = "success"
+          if [[ "$QA_US_SERVICE_ENABLED" == "true" ]]; then
+            test "${{ steps.us_parity.outcome }}" = "success"
+            test "${{ steps.us_readiness.outcome }}" = "success"
+            test "${{ steps.us_ui_e2e.outcome }}" = "success"
+            if test "${{ steps.us_live.outcome }}" != "success"; then
+              echo "::warning::US read-only live QA reported a post-deploy operational P0; evidence is retained."
+            fi
+          fi
           if test "${{ steps.dashboard_live.outcome }}" != "success"; then
             echo "::warning::Domestic read-only live QA reported a post-deploy operational P0; evidence is retained."
-          fi
-          if test "${{ steps.us_live.outcome }}" != "success"; then
-            echo "::warning::US read-only live QA reported a post-deploy operational P0; evidence is retained."
           fi
 
   retire_unused_ollama:
