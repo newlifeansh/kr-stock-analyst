@@ -13,7 +13,7 @@ concurrency:
 jobs:
   e2e:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
@@ -48,6 +48,13 @@ jobs:
           export RAILWAY_RESUME_IMAGE_REF
           test -n "$RAILWAY_RESUME_IMAGE_REF"
           ./scripts/railway_staging_runtime.sh up
+      - name: Wait for staging data after the collector starts
+        run: >-
+          python -m app.qa.release_data_readiness
+          --surface "${{ matrix.surface }}"
+          --base-url "$QA_BASE_URL"
+          --wait-seconds 1200
+          --output artifacts/qa-data-signal/readiness.json
       - name: Run mobile dark and light E2E
         run: |
           test -n "$QA_BASE_URL"

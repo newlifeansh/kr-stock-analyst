@@ -444,7 +444,9 @@ def test_staging_targets_and_qa_evidence_are_separate_for_both_products() -> Non
     }
     assert release_case["inputs"]["scheduled_live_qa"] == {
         "schedule": "read-only production dashboard and US surfaces",
-        "manual": "resume isolated staging, run live QA, then stop staging",
+        "manual": "resume isolated staging, wait for current collector data, run live or browser QA, then stop staging",
+        "us_production_readiness": "wait up to 600 seconds for the current completed-session snapshot before live QA",
+        "staging_readiness": "wait up to 1200 seconds for ready data and retain the readiness report even when the checks cannot start",
         "production_mutation": False,
     }
 
@@ -542,11 +544,21 @@ def test_scheduled_live_qa_reads_production_without_resuming_staging() -> None:
     assert "vars.US_PRODUCTION_BASE_URL || vars.PRODUCTION_BASE_URL" in scheduled
     assert 'surface "${{ matrix.surface }}"' in scheduled
     assert "--mode live" in scheduled
+    assert scheduled.index("app.qa.release_data_readiness") < scheduled.index("--mode live")
+    assert "if: matrix.surface == 'us'" in scheduled
+    assert "path: artifacts/qa-data-signal/*.json" in scheduled
     assert "railway_staging_runtime.sh" not in scheduled
     assert "RAILWAY_API_TOKEN" not in scheduled
     assert "--direct-kis" not in scheduled
     assert "if: ${{ github.event_name == 'workflow_dispatch' }}" in manual
     assert "environment: staging" in manual
     assert "./scripts/railway_staging_runtime.sh up" in manual
+    assert manual.index("railway_staging_runtime.sh up") < manual.index("app.qa.release_data_readiness")
+    assert manual.index("app.qa.release_data_readiness") < manual.index("--mode live")
+    assert "path: artifacts/qa-data-signal/*.json" in manual
     assert "if: ${{ always() && github.event_name == 'workflow_dispatch' }}" in shutdown
     assert "needs: live_staging" in shutdown
+
+    browser = Path(".github/workflows/qa-data-signal-e2e.yml").read_text(encoding="utf-8")
+    assert browser.index("railway_staging_runtime.sh up") < browser.index("app.qa.release_data_readiness")
+    assert browser.index("app.qa.release_data_readiness") < browser.index("--mode e2e")

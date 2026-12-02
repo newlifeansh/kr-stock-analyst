@@ -1288,6 +1288,7 @@ PYTEST_QA_CASE_TESTS: dict[str, tuple[str, ...]] = {
         "tests.test_us_market."
         "test_completed_session_quote_accepts_only_half_cent_prior_screen_rounding",
         "tests.test_us_market.test_completed_session_quote_validates_subcent_nasdaq_close_and_cap",
+        "tests.test_us_market.test_completed_session_quote_crosschecks_different_daily_close_at_final_minute",
         "tests.test_us_signal_universe."
         "test_prior_session_bridge_repairs_isolated_batch_omission_with_quote_price",
         "tests.test_us_signal_universe."

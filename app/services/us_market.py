@@ -949,6 +949,52 @@ def _quote_price_payload_is_usable(quote: dict[str, object]) -> bool:
     return all(quote.get(key) not in (None, "", {}) for key in required)
 
 
+def _yahoo_us_equity_quote_date(code: str, quote: dict[str, object]) -> Optional[date]:
+    if (
+        _symbol(str(quote.get("symbol") or "")).replace("-", ".") != code.replace("-", ".")
+        or _fmt_market(str(quote.get("exchange") or "").upper()) not in {"NYSE", "NASDAQ"}
+        or str(quote.get("currency") or "").upper() != "USD"
+        or str(quote.get("quoteType") or "").upper() != "EQUITY"
+    ):
+        return None
+    try:
+        return datetime.fromtimestamp(
+            int(quote.get("regularMarketTime") or 0), timezone.utc,
+        ).astimezone(NEW_YORK_TZ).date()
+    except (TypeError, ValueError, OSError, OverflowError):
+        return None
+
+
+def _yahoo_final_regular_minute_close(
+    code: str, completed_date: date, exchange: str,
+) -> Optional[Decimal]:
+    session = official_us_market_session(completed_date)
+    if session is None:
+        return None
+    chart = fetch_chart_range(code, range_="5d", interval="1m", refresh=True)
+    meta = chart.get("meta") or {}
+    if (
+        _symbol(str(meta.get("symbol") or "")).replace("-", ".") != code.replace("-", ".")
+        or _fmt_market(str(meta.get("exchangeName") or "").upper()) != exchange
+        or str(meta.get("currency") or "").upper() != "USD"
+        or str(meta.get("instrumentType") or "").upper() != "EQUITY"
+    ):
+        return None
+    final_minute = int((session.close_at - timedelta(minutes=1)).timestamp())
+    timestamps = chart.get("timestamp") or []
+    if timestamps.count(final_minute) != 1:
+        return None
+    index = timestamps.index(final_minute)
+    bars = (chart.get("indicators", {}).get("quote") or [{}])[0]
+    close = _to_decimal(_list_get(bars.get("close") or [], index))
+    volume = _to_decimal(_list_get(bars.get("volume") or [], index))
+    if close is None or not close.is_finite() or close <= 0:
+        return None
+    if volume is None or not volume.is_finite() or volume <= 0:
+        return None
+    return close
+
+
 def _nasdaq_completed_market_cap_from_detail(
     code: str,
     completed_date: date,
@@ -958,10 +1004,8 @@ def _nasdaq_completed_market_cap_from_detail(
 ) -> int:
     """Cross-check a current Nasdaq detail cap against the prior screen shares.
 
-    A screener's previous-session last sale can differ by a cent from Yahoo's
-    previous close. The dated Nasdaq detail independently reports both closes
-    and the current cap; its cap must imply exactly the same share count as the
-    prior Nasdaq screen before it can bridge an incomplete Yahoo ADR quote.
+    Its current cap must agree with the prior screen's share count, and its
+    prices must be corroborated by Yahoo's dated regular-session observations.
     """
     if str(prior_screen.get("screen_exchange") or "").upper() not in {"NYSE", "NASDAQ"}:
         raise ValueError("Prior Nasdaq screen exchange is missing")
@@ -994,8 +1038,13 @@ def _nasdaq_completed_market_cap_from_detail(
     if not isinstance(info_close, dict) or not isinstance(summary_values, dict):
         raise ValueError("Nasdaq completed-session detail is incomplete")
     stamp = str(info_close.get("lastTradeTimestamp") or "")
-    match = re.fullmatch(r"Closed at ([A-Z][a-z]{2} \d{1,2}, \d{4}) 4:00 PM ET", stamp)
-    if match is None or datetime.strptime(match.group(1), "%b %d, %Y").date() != completed_date:
+    session = official_us_market_session(completed_date)
+    match = re.fullmatch(r"Closed at (.+) ET", stamp)
+    if (
+        session is None or match is None
+        or datetime.strptime(match.group(1), "%b %d, %Y %I:%M %p").replace(tzinfo=NEW_YORK_TZ)
+        != session.close_at
+    ):
         raise ValueError("Nasdaq detail is not the completed regular session")
 
     def number(value: object) -> Optional[Decimal]:
@@ -1017,9 +1066,6 @@ def _nasdaq_completed_market_cap_from_detail(
         str(exchange_row.get("value") or "").upper()
         != str(prior_screen["screen_exchange"]).upper()
         or current_price is None or current_price <= 0
-        # Nasdaq can retain sub-cent prices while Yahoo rounds to cents.
-        # Ignore binary float noise at the half-cent comparison boundary.
-        or abs(current_price - completed_close).quantize(Decimal("0.00001")) > Decimal("0.005")
         or previous_price is None or previous_price <= 0
         or abs(previous_price - prior_close).quantize(Decimal("0.00001")) > Decimal("0.005")
         or current_cap is None or current_cap <= 0
@@ -1033,6 +1079,18 @@ def _nasdaq_completed_market_cap_from_detail(
     )
     if abs(current_cap - derived_cap) > 1:
         raise ValueError("Nasdaq completed-session share count conflicts")
+    # The official Nasdaq price can match Yahoo's final traded minute even
+    # when the Yahoo daily bar uses a different closing print.
+    half_cent = Decimal("0.005")
+    if abs(current_price - completed_close).quantize(Decimal("0.00001")) > half_cent:
+        minute_close = _yahoo_final_regular_minute_close(
+            code, completed_date, str(prior_screen["screen_exchange"]).upper(),
+        )
+        if (
+            minute_close is None
+            or abs(current_price - minute_close).quantize(Decimal("0.00001")) > half_cent
+        ):
+            raise ValueError("Nasdaq completed-session close is not corroborated")
     return int(current_cap)
 
 
@@ -1075,36 +1133,23 @@ def fetch_us_completed_session_quote(
 ) -> dict[str, object]:
     """Return a quote proven against one completed US session.
 
-    Yahoo can leave an ADR's quote endpoint on the prior session in one edge
-    region while its chart is current. A missing share count may be recovered
-    only from the immediately preceding Nasdaq screen when both chart closes
-    and the current batch quote independently agree with their source dates.
+    Yahoo can leave an ADR's quote endpoint on the prior session while the
+    chart is current. Reconstruct missing cap data using dated chart, share
+    count and exchange evidence.
     """
 
     code = _symbol(symbol)
     try:
         summary = fetch_us_quote_price(code, refresh=refresh)
     except ValueError:
-        if not isinstance(fallback_quote, dict):
-            raise
-        summary = dict(fallback_quote)
-    observed_symbol = _symbol(str(summary.get("symbol") or ""))
-    observed_exchange = str(summary.get("exchange") or "").upper()
-    observed_currency = str(summary.get("currency") or "").upper()
-    observed_type = str(summary.get("quoteType") or "").upper()
-    try:
-        observed_date = datetime.fromtimestamp(
-            int(summary.get("regularMarketTime") or 0),
-            timezone.utc,
-        ).astimezone(NEW_YORK_TZ).date()
-    except (TypeError, ValueError, OSError):
-        observed_date = None
+        summary = {}
+    observed_date = _yahoo_us_equity_quote_date(code, summary)
+    fallback_date = _yahoo_us_equity_quote_date(code, fallback_quote or {})
+    if not summary or (observed_date != completed_date and fallback_date == completed_date):
+        summary = fallback_quote or {}
+        observed_date = fallback_date
     if (
         _quote_price_payload_is_usable(summary)
-        and observed_symbol.replace("-", ".") == code.replace("-", ".")
-        and observed_exchange in {"NMS", "NGM", "NCM", "NYQ", "NASDAQ", "NYSE"}
-        and observed_currency == "USD"
-        and observed_type == "EQUITY"
         and observed_date == completed_date
     ):
         return summary
@@ -1185,25 +1230,23 @@ def fetch_us_completed_session_quote(
             and bar_volume is not None and bar_volume > 0
             and bar_low - Decimal("0.005") <= meta_price <= bar_high + Decimal("0.005")
             and chart_symbol.replace("-", ".") == code.replace("-", ".")
-            and observed_symbol.replace("-", ".") == code.replace("-", ".")
             and str(meta.get("exchangeName") or "").upper()
             in {"NMS", "NGM", "NCM", "NYQ", "NASDAQ", "NYSE"}
             and str(meta.get("currency") or "").upper() == "USD"
             and str(meta.get("instrumentType") or "").upper() == "EQUITY"
-            and observed_exchange in {"NMS", "NGM", "NCM", "NYQ", "NASDAQ", "NYSE"}
-            and observed_currency == "USD"
-            and observed_type == "EQUITY"
         ):
             completed_close = meta_price
             price_derivation = "verified_chart_meta_regular_price_for_null_close"
     if completed_timestamp is None or completed_close is None:
         raise ValueError("Yahoo chart does not contain the completed-session close")
 
-    shares = (
-        _to_decimal(summary.get("sharesOutstanding"))
-        or _to_decimal(summary.get("impliedSharesOutstanding"))
-    )
-    if shares is None or shares <= 0:
+    shares = None
+    if observed_date is not None:
+        shares = (
+            _to_decimal(summary.get("sharesOutstanding"))
+            or _to_decimal(summary.get("impliedSharesOutstanding"))
+        )
+    if observed_date is not None and (shares is None or shares <= 0):
         summary_market_cap = _to_decimal(summary.get("marketCap"))
         summary_price = _to_decimal(summary.get("regularMarketPrice"))
         if (
@@ -1231,14 +1274,6 @@ def fetch_us_completed_session_quote(
             and screen_cap is not None and screen_cap > 0
             and screen_price is not None and screen_price > 0
             and prior_close is not None
-            and current_price is not None and current_price > 0
-            and current_price.quantize(Decimal("0.01"))
-            == completed_close.quantize(Decimal("0.01"))
-            and observed_date == completed_date
-            and observed_symbol.replace("-", ".") == code.replace("-", ".")
-            and observed_exchange in {"NMS", "NGM", "NCM", "NYQ", "NASDAQ", "NYSE"}
-            and observed_currency == "USD"
-            and observed_type == "EQUITY"
             and chart_symbol.replace("-", ".") == code.replace("-", ".")
             and str(meta.get("exchangeName") or "").upper()
             in {"NMS", "NGM", "NCM", "NYQ", "NASDAQ", "NYSE"}
@@ -1246,15 +1281,21 @@ def fetch_us_completed_session_quote(
             and str(meta.get("instrumentType") or "").upper() == "EQUITY"
         ):
             raise ValueError("Prior Nasdaq share-count bridge evidence is incomplete")
-        # The ordinary path tolerates only a half-cent display rounding gap.
-        # For a larger gap, require a dated Nasdaq detail whose current cap
-        # implies the same share count as the prior Nasdaq screen, and whose
-        # two closes independently match Yahoo's dated chart bars.
-        if abs(prior_close - screen_price) <= Decimal("0.005"):
+        current_quote_matches = bool(
+            current_price is not None and current_price > 0
+            and current_price.quantize(Decimal("0.01"))
+            == completed_close.quantize(Decimal("0.01"))
+            and observed_date == completed_date
+        )
+        if current_quote_matches and abs(prior_close - screen_price) <= Decimal("0.005"):
             shares = screen_cap / screen_price
             market_cap_derivation = "prior_nasdaq_shares_x_yahoo_completed_close"
         else:
             try:
+                if _fmt_market(str(meta.get("exchangeName") or "").upper()) != str(
+                    prior_screen.get("screen_exchange") or ""
+                ).upper():
+                    raise ValueError("Nasdaq detail and chart exchanges differ")
                 nasdaq_market_cap = _nasdaq_completed_market_cap_from_detail(
                     code, completed_date, completed_close, prior_close,
                     prior_screen,

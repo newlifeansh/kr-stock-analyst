@@ -28,6 +28,11 @@ def dashboard_readiness(
     summary = {
         "status": payload.get("status"),
         "as_of": payload.get("as_of"),
+        "dataset_states": {
+            name: dataset.get("state")
+            for name, dataset in datasets.items()
+            if isinstance(dataset, dict)
+        },
         "news_state": news.get("state"),
         "news_latest_published_at": news.get("latest_published_at"),
         "stock_news_state": stock_news.get("state"),
@@ -118,6 +123,7 @@ def us_readiness(
     if quant_payload.get("rollout_mode") == "hybrid_forward":
         summary["hybrid_status"] = quant_payload.get("hybrid_status")
         summary["daily_setup_ready"] = quant_payload.get("daily_setup_ready")
+        summary["daily_setup_data_state"] = quant_payload.get("daily_setup_data_state")
         summary["collector_fresh"] = quant_payload.get("collector_fresh")
         ready = bool(ready and quant_payload.get("hybrid_ledger_ready") is True
                      and quant_payload.get("daily_setup_ready") is True

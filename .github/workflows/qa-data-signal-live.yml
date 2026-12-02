@@ -20,7 +20,7 @@ jobs:
   live_production:
     if: ${{ github.event_name == 'schedule' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -35,6 +35,14 @@ jobs:
           cache: pip
       - name: Install project and QA dependencies
         run: pip install -e '.[qa,mcp]'
+      - name: Wait for the current US completed-session snapshot
+        if: matrix.surface == 'us'
+        run: >-
+          python -m app.qa.release_data_readiness
+          --surface us
+          --base-url "$QA_BASE_URL"
+          --wait-seconds 600
+          --output artifacts/qa-data-signal/readiness.json
       - name: Run read-only production checks
         run: |
           test -n "$QA_BASE_URL"
@@ -48,14 +56,14 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: qa-data-signal-live-production-${{ matrix.surface }}-${{ github.run_id }}
-          path: artifacts/qa-data-signal/live.json
+          path: artifacts/qa-data-signal/*.json
           if-no-files-found: error
           retention-days: 30
 
   live_staging:
     if: ${{ github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
@@ -90,6 +98,13 @@ jobs:
           export RAILWAY_RESUME_IMAGE_REF
           test -n "$RAILWAY_RESUME_IMAGE_REF"
           ./scripts/railway_staging_runtime.sh up
+      - name: Wait for staging data after the collector starts
+        run: >-
+          python -m app.qa.release_data_readiness
+          --surface "${{ matrix.surface }}"
+          --base-url "$QA_BASE_URL"
+          --wait-seconds 1200
+          --output artifacts/qa-data-signal/readiness.json
       - name: Run read-only staging and source checks
         shell: bash
         run: |
@@ -109,7 +124,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: qa-data-signal-live-${{ matrix.surface }}-${{ github.run_id }}
-          path: artifacts/qa-data-signal/live.json
+          path: artifacts/qa-data-signal/*.json
           if-no-files-found: error
           retention-days: 30
 
