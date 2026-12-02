@@ -28,6 +28,11 @@ def dashboard_readiness(
     summary = {
         "status": payload.get("status"),
         "as_of": payload.get("as_of"),
+        "dataset_states": {
+            name: dataset.get("state")
+            for name, dataset in datasets.items()
+            if isinstance(dataset, dict)
+        },
         "news_state": news.get("state"),
         "news_latest_published_at": news.get("latest_published_at"),
         "stock_news_state": stock_news.get("state"),

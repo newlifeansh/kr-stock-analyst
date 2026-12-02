@@ -16,6 +16,9 @@ concurrency:
   group: domestic-staging-runtime
   cancel-in-progress: false
 
+env:
+  QA_US_SERVICE_ENABLED: ${{ vars.US_MARKET_SERVICE_ENABLED == 'true' }}
+
 jobs:
   live_production:
     if: ${{ github.event_name == 'schedule' }}
@@ -24,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        surface: [dashboard, us]
+        surface: ${{ fromJSON(vars.US_MARKET_SERVICE_ENABLED == 'true' && '["dashboard","us"]' || '["dashboard"]') }}
     env:
       QA_BASE_URL: ${{ matrix.surface == 'us' && vars.US_PRODUCTION_BASE_URL || vars.PRODUCTION_BASE_URL }}
     steps:
@@ -55,11 +58,11 @@ jobs:
   live_staging:
     if: ${{ github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
-        surface: [dashboard, us]
+        surface: ${{ fromJSON(vars.US_MARKET_SERVICE_ENABLED == 'true' && '["dashboard","us"]' || '["dashboard"]') }}
     environment: staging
     env:
       QA_BASE_URL: ${{ matrix.surface == 'us' && vars.US_STAGING_BASE_URL || vars.DASHBOARD_STAGING_BASE_URL }}
@@ -90,6 +93,13 @@ jobs:
           export RAILWAY_RESUME_IMAGE_REF
           test -n "$RAILWAY_RESUME_IMAGE_REF"
           ./scripts/railway_staging_runtime.sh up
+      - name: Wait for staging data after the collector starts
+        run: >-
+          python -m app.qa.release_data_readiness
+          --surface "${{ matrix.surface }}"
+          --base-url "$QA_BASE_URL"
+          --wait-seconds 1200
+          --output artifacts/qa-data-signal/readiness.json
       - name: Run read-only staging and source checks
         shell: bash
         run: |
@@ -109,7 +119,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: qa-data-signal-live-${{ matrix.surface }}-${{ github.run_id }}
-          path: artifacts/qa-data-signal/live.json
+          path: artifacts/qa-data-signal/*.json
           if-no-files-found: error
           retention-days: 30
 
@@ -122,7 +132,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        surface: [dashboard, us]
+        surface: ${{ fromJSON(vars.US_MARKET_SERVICE_ENABLED == 'true' && '["dashboard","us"]' || '["dashboard"]') }}
     env:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       RAILWAY_PROJECT_ID: ${{ matrix.surface == 'us' && vars.US_STAGING_RAILWAY_PROJECT_ID || vars.DASHBOARD_STAGING_RAILWAY_PROJECT_ID }}

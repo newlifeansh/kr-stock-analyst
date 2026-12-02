@@ -10,14 +10,17 @@ concurrency:
   group: domestic-staging-runtime
   cancel-in-progress: false
 
+env:
+  QA_US_SERVICE_ENABLED: ${{ vars.US_MARKET_SERVICE_ENABLED == 'true' }}
+
 jobs:
   e2e:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
-        surface: [dashboard, us]
+        surface: ${{ fromJSON(vars.US_MARKET_SERVICE_ENABLED == 'true' && '["dashboard","us"]' || '["dashboard"]') }}
     environment: staging
     env:
       QA_BASE_URL: ${{ matrix.surface == 'us' && vars.US_STAGING_BASE_URL || vars.DASHBOARD_STAGING_BASE_URL }}
@@ -48,6 +51,13 @@ jobs:
           export RAILWAY_RESUME_IMAGE_REF
           test -n "$RAILWAY_RESUME_IMAGE_REF"
           ./scripts/railway_staging_runtime.sh up
+      - name: Wait for staging data after the collector starts
+        run: >-
+          python -m app.qa.release_data_readiness
+          --surface "${{ matrix.surface }}"
+          --base-url "$QA_BASE_URL"
+          --wait-seconds 1200
+          --output artifacts/qa-data-signal/readiness.json
       - name: Run mobile dark and light E2E
         run: |
           test -n "$QA_BASE_URL"
@@ -87,7 +97,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        surface: [dashboard, us]
+        surface: ${{ fromJSON(vars.US_MARKET_SERVICE_ENABLED == 'true' && '["dashboard","us"]' || '["dashboard"]') }}
     env:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       RAILWAY_PROJECT_ID: ${{ matrix.surface == 'us' && vars.US_STAGING_RAILWAY_PROJECT_ID || vars.DASHBOARD_STAGING_RAILWAY_PROJECT_ID }}
