@@ -2,9 +2,14 @@ name: QA data-signal live
 
 on:
   workflow_dispatch:
+    inputs:
+      target:
+        description: "Read current production data or explicitly start isolated staging"
+        type: choice
+        options: [production, staging]
+        default: production
   schedule:
     # Read-only production checks at KST weekdays 08:20, 10:00 and 16:20.
-    # Manual dispatch uses the isolated staging runtime below.
     - cron: "20 23 * * 0-4"
     - cron: "0 1 * * 1-5"
     - cron: "20 7 * * 1-5"
@@ -13,7 +18,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: domestic-staging-runtime
+  group: ${{ github.event_name == 'workflow_dispatch' && inputs.target == 'staging' && 'domestic-staging-runtime' || 'qa-data-signal-production' }}
   cancel-in-progress: false
 
 env:
@@ -21,7 +26,7 @@ env:
 
 jobs:
   live_production:
-    if: ${{ github.event_name == 'schedule' }}
+    if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.target != 'staging') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -56,7 +61,7 @@ jobs:
           retention-days: 30
 
   live_staging:
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.target == 'staging' }}
     runs-on: ubuntu-latest
     timeout-minutes: 50
     strategy:
@@ -124,7 +129,7 @@ jobs:
           retention-days: 30
 
   shutdown_staging:
-    if: ${{ always() && github.event_name == 'workflow_dispatch' }}
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.target == 'staging' }}
     needs: live_staging
     runs-on: ubuntu-latest
     timeout-minutes: 15
