@@ -93,6 +93,50 @@ jobs:
           export RAILWAY_RESUME_IMAGE_REF
           test -n "$RAILWAY_RESUME_IMAGE_REF"
           ./scripts/railway_staging_runtime.sh up
+      - name: Move only domestic staging to the verified December 1 image
+        if: matrix.surface == 'dashboard'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RAILWAY_PROJECT_ID" = bff97fc1-2f6a-4392-a67b-6498276b4e2c
+          test "$RAILWAY_WEB_SERVICE" = 23e9926d-681f-4a83-9101-4bcd5847e27a
+          test "$RAILWAY_COLLECTOR_SERVICE" = b59cd9ea-f4a6-4df7-9a99-cf9457240701
+          original="ghcr.io/newlifeansh/kr-stock-analyst@sha256:5e06d79a6bbeabb4671b449820a8825988ae23dad138a35b67cad918e62626b9"
+          tested="ghcr.io/newlifeansh/kr-stock-analyst@sha256:a37dbd011bfb8a64bbed63dde4b4a1a25f08ace7e61847627ea2bcc0fb26069f"
+          configured="$(./scripts/railway_staging_runtime.sh pin)"
+          if [[ "$configured" == "$original" ]]; then
+            restore_previous_sources() {
+              for service in "$RAILWAY_COLLECTOR_SERVICE" "$RAILWAY_WEB_SERVICE"; do
+                railway service source connect --image "$original" --json \
+                  --project "$RAILWAY_PROJECT_ID" --environment staging --service "$service" > /dev/null || true
+              done
+            }
+            trap restore_previous_sources EXIT
+            for service in "$RAILWAY_COLLECTOR_SERVICE" "$RAILWAY_WEB_SERVICE"; do
+              railway service source connect --image "$tested" --json \
+                --project "$RAILWAY_PROJECT_ID" --environment staging --service "$service" > /dev/null
+            done
+            test "$(./scripts/railway_staging_runtime.sh pin)" = "$tested"
+            trap - EXIT
+          else
+            test "$configured" = "$tested"
+          fi
+          for attempt in $(seq 1 35); do
+            ready=0
+            for service in "$RAILWAY_COLLECTOR_SERVICE" "$RAILWAY_WEB_SERVICE"; do
+              deployments="$(railway deployment list --json --limit 3 \
+                --project "$RAILWAY_PROJECT_ID" --environment staging --service "$service")"
+              if jq -e --arg image "$tested" '.[0] | .status == "SUCCESS" and .meta.image == $image' <<<"$deployments" > /dev/null; then
+                ready=$((ready + 1))
+              fi
+            done
+            if [[ "$ready" == "2" ]]; then
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "The verified image did not become healthy on both staging services." >&2
+          exit 1
       - name: Wait for staging data after the collector starts
         run: >-
           python -m app.qa.release_data_readiness
