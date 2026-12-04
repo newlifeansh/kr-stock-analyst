@@ -129,6 +129,17 @@ def shell_asset_version(shell: str, attribute: str, path: str, version: str) -> 
 # clear the corresponding QA case. Existing catalog entries keep the legacy
 # suite-level evidence contract until they are migrated incrementally.
 PYTEST_QA_CASE_TESTS: dict[str, tuple[str, ...]] = {
+    "SIG-PUSH-CONSENT-001": (
+        "tests.test_push_rotation_ui.test_dashboard_recovers_provider_proven_vapid_key_rotation",
+        *(
+            f"tests.test_notification_opt_out_gate.test_notification_consent_survives_state_refresh[{scenario}]"
+            for scenario in (
+                "off-no-subscription", "server-disabled", "status-error",
+                "late-enable-after-off", "late-error-after-off",
+                "late-disable-after-enable", "late-error-after-enable",
+            )
+        ),
+    ),
     "DATA-COM-003": (
         "tests.test_complete_snapshots.test_claim_preserves_queue_order_without_fetching_snapshot_bodies",
         "tests.test_complete_snapshots.test_unleased_publish_uses_returned_key_when_rowcount_is_unknown",
