@@ -1537,6 +1537,7 @@ const state = {
   morningMoneyBriefingRefreshTimer: null,
   pushConfig: null,
   pushNotificationBusy: false,
+  pushNotificationRefreshSequence: 0,
   pushNotificationEnabled: false,
   pushNotificationSheetMode: "settings",
   pushNotificationEntryPromptChecked: false,
@@ -12510,7 +12511,7 @@ async function applyWatchlistId(shareId, options = {}) {
       "success"
     );
     if (!elements.loginGate || elements.loginGate.hidden) {
-      void refreshPushNotificationState({ syncServer: false });
+      void refreshPushNotificationState();
     }
     updateWatchButton();
     updateRecommendationWatchButtons();
@@ -14154,7 +14155,7 @@ async function maybeShowPushNotificationEntryPrompt() {
     return;
   }
   state.pushNotificationEntryPromptChecked = true;
-  await refreshPushNotificationState({ syncServer: false });
+  await refreshPushNotificationState();
   if (serviceUpdateBlocksPushNotificationPrompt()) {
     state.pushNotificationEntryPromptChecked = false;
     return;
@@ -14248,8 +14249,7 @@ async function openPushNotificationCenter() {
     return;
   }
   const likelyEnabled = state.pushNotificationEnabled
-    || readCachedPushEnabled()
-    || (webPushSupported() && Notification.permission === "granted");
+    || readCachedPushEnabled();
   if (!likelyEnabled) {
     showPushNotificationSheet();
     if (!state.pushNotificationBusy) {
@@ -14257,8 +14257,6 @@ async function openPushNotificationCenter() {
     }
     return;
   }
-  state.pushNotificationEnabled = true;
-  writeCachedPushEnabled(true);
   hydratePushNotificationHistory();
   state.notificationReturnView = state.view === "notifications" ? state.notificationReturnView : state.view;
   setView("notifications");
@@ -14652,6 +14650,7 @@ async function fetchPushSubscriptionStatus(shareId, endpoint) {
 }
 
 async function disablePushNotifications(shareId = state.watchlistId) {
+  state.pushNotificationRefreshSequence += 1;
   if (!shareId || !webPushSupported()) {
     return;
   }
@@ -14676,7 +14675,17 @@ async function disablePushNotifications(shareId = state.watchlistId) {
   await subscription.unsubscribe();
 }
 
-async function refreshPushNotificationState(options = {}) {
+async function refreshPushNotificationState() {
+  if (state.pushNotificationBusy) {
+    return;
+  }
+  const sequence = ++state.pushNotificationRefreshSequence;
+  const shareId = state.watchlistId;
+  const marketScope = pushMarketScope();
+  const isCurrent = () => sequence === state.pushNotificationRefreshSequence
+    && shareId === state.watchlistId
+    && marketScope === pushMarketScope()
+    && !state.pushNotificationBusy;
   if (!elements.pushNotificationButton || !state.watchlistId) {
     updatePushNotificationButton({ hidden: true });
     return;
@@ -14696,6 +14705,9 @@ async function refreshPushNotificationState(options = {}) {
   }
   try {
     const config = await loadPushConfig();
+    if (!isCurrent()) {
+      return;
+    }
     state.pushNotificationConditions = normalizePushNotificationConditions(state.pushNotificationConditions);
     if (!config.enabled || !config.public_key) {
       state.pushNotificationEnabled = false;
@@ -14715,23 +14727,16 @@ async function refreshPushNotificationState(options = {}) {
       setPushNotificationStatus("브라우저 설정에서 알림 권한을 허용해주세요.", "error");
       return;
     }
-    let subscription = await currentPushSubscription();
-    if (
-      Notification.permission === "granted"
-      && (!subscription || !pushSubscriptionUsesKey(subscription, config.public_key))
-    ) {
-      subscription = await ensureCurrentPushSubscription(config);
+    // Browser permission survives opt-out. Only the explicit save action may
+    // create, rotate, or reactivate a subscription; refresh is read-only.
+    const subscription = await currentPushSubscription();
+    if (!isCurrent()) {
+      return;
     }
     if (subscription) {
-      let status = await fetchPushSubscriptionStatus(state.watchlistId, subscription.endpoint).catch(() => null);
-      if (status?.key_rotation_required) {
-        state.pushNotificationConditions = normalizePushNotificationConditions(status.conditions || state.pushNotificationConditions);
-        await disablePushNotifications(state.watchlistId);
-        subscription = await ensureCurrentPushSubscription(config);
-        status = null;
-      }
-      if (!status?.enabled || options.syncServer) {
-        status = await savePushSubscription(state.watchlistId, subscription);
+      const status = await fetchPushSubscriptionStatus(shareId, subscription.endpoint);
+      if (!isCurrent()) {
+        return;
       }
       state.pushNotificationEnabled = status?.enabled === true;
       writeCachedPushEnabled(state.pushNotificationEnabled);
@@ -14752,12 +14757,19 @@ async function refreshPushNotificationState(options = {}) {
     updatePushNotificationDisableButton({ hidden: true });
     setPushNotificationStatus("추천 업데이트와 관심종목의 급등락, 공시, 리포트를 알려드려요.");
   } catch {
+    if (!isCurrent()) {
+      return;
+    }
     state.pushNotificationEnabled = false;
     writeCachedPushEnabled(false);
     stopPushNotificationUnreadRefresh();
     updatePushNotificationButton({ label: "알림 다시 시도", buttonText: "재시도" });
     updatePushNotificationDisableButton({ hidden: true });
     setPushNotificationStatus("알림 상태를 확인하지 못했습니다.", "error");
+  } finally {
+    if (isCurrent()) {
+      updatePushNotificationSheet();
+    }
   }
 }
 
@@ -14777,18 +14789,27 @@ async function savePushNotificationSettings(options = {}) {
   const sourceMode = state.pushNotificationSheetMode;
   const wasPushNotificationEnabled = state.pushNotificationEnabled;
   state.pushNotificationConditions = conditions;
+  state.pushNotificationRefreshSequence += 1;
   state.pushNotificationBusy = true;
   let saveFailed = false;
+  let refreshAfterSave = false;
   updatePushNotificationSheet();
   try {
     const config = await loadPushConfig();
     if (!config.enabled || !config.public_key) {
       throw new Error("push is not configured");
     }
+    // A provider-proven key change is repaired only after an explicit save.
+    const previousSubscription = await currentPushSubscription();
+    if (previousSubscription) {
+      const status = await fetchPushSubscriptionStatus(state.watchlistId, previousSubscription.endpoint).catch(() => null);
+      if (status?.key_rotation_required) {
+        await disablePushNotifications(state.watchlistId);
+      }
+    }
     const subscription = await ensureCurrentPushSubscription(config, { requestPermission: true });
     if (!subscription) {
-      await refreshPushNotificationState();
-      updatePushNotificationSheet();
+      refreshAfterSave = true;
       return;
     }
     const result = await savePushSubscription(state.watchlistId, subscription);
@@ -14822,6 +14843,9 @@ async function savePushNotificationSettings(options = {}) {
     setPushNotificationStatus("알림을 설정하지 못했습니다. 잠시 후 다시 시도해주세요.", "error");
   } finally {
     state.pushNotificationBusy = false;
+    if (refreshAfterSave) {
+      await refreshPushNotificationState();
+    }
     updatePushNotificationSheet();
     if (saveFailed) {
       setPushNotificationSheetStatus("알림을 저장하지 못했습니다. 잠시 후 다시 시도해주세요.", "error");
@@ -14878,6 +14902,8 @@ async function disablePushNotificationsFromUi() {
     await disablePushNotifications(state.watchlistId);
     state.pushNotificationEnabled = false;
     writeCachedPushEnabled(false);
+    stopPushNotificationUnreadRefresh();
+    setPushNotificationUnread(false);
     closePushNotificationSheet();
     updatePushNotificationButton({ label: "알림 켜기", buttonText: "알림 켜기" });
     updatePushNotificationDisableButton({ hidden: true });

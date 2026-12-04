@@ -44,6 +44,8 @@ const state = {
   watchlistId: "kr-rotation-test",
   pushNotificationConditions: ["recommendation_update"],
   pushNotificationEnabled: false,
+  pushNotificationBusy: false,
+  pushNotificationRefreshSequence: 0,
 };
 const context = {
   Uint8Array,
@@ -65,6 +67,9 @@ const context = {
   updatePushNotificationDisableButton: () => {},
   setPushNotificationStatus: () => {},
   loadPushNotificationHistory: async () => {},
+  updatePushNotificationSheet: () => {},
+  closePushNotificationSheet: () => {},
+  setPushNotificationSheetStatus: () => {},
   fetch: async (url, options = {}) => {
     const method = options.method || "GET";
     if (method === "GET" && url.includes("/status?")) {
@@ -89,13 +94,17 @@ const context = {
 
 const selected = [
   extract("function pushApplicationServerKey(value)", "function setPushNotificationStatus("),
-  extract("async function currentPushSubscription()", "async function savePushNotificationSettings("),
+  extract("async function currentPushSubscription()", "async function sendPushTestNotification("),
 ].join("\n");
 
 (async () => {
   await vm.runInNewContext(`${selected}\nrefreshPushNotificationState();`, context);
+  assert.equal(state.pushNotificationEnabled, false);
+  assert.deepEqual(calls, ["server-reports-rotation"]);
+  await vm.runInNewContext("savePushNotificationSettings({conditions: state.pushNotificationConditions});", context);
   assert.equal(state.pushNotificationEnabled, true);
   assert.deepEqual(calls, [
+    "server-reports-rotation",
     "server-reports-rotation",
     "server-delete-old",
     "browser-unsubscribe-old",
