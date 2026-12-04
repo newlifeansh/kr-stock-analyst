@@ -13,6 +13,13 @@ from bs4 import BeautifulSoup
 from typer.testing import CliRunner
 
 
+@pytest.fixture(autouse=True)
+def fixed_qa_service_scope(monkeypatch):
+    # Operational workflow flags must not disable the fixture's US assertions.
+    # Tests of the disabled service explicitly override this default to false.
+    monkeypatch.setenv("QA_US_SERVICE_ENABLED", "true")
+
+
 def test_forward_cohort_qa_accepts_only_version_matched_dates():
     from app.qa.runner import _forward_cohort_dates, QaFailure
     legacy = {"cohort_market_cap_date":"2026-09-02", "period_start":"2026-09-04", "period_end":"2026-10-12"}
