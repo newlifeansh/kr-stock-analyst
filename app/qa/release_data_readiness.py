@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import time
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -20,6 +20,7 @@ def dashboard_readiness(
 ) -> tuple[bool, dict[str, Any]]:
     datasets = payload.get("datasets") if isinstance(payload.get("datasets"), dict) else {}
     news = datasets.get("news") if isinstance(datasets.get("news"), dict) else {}
+    price = datasets.get("price") if isinstance(datasets.get("price"), dict) else {}
     stock_news = (
         datasets.get("stock_news")
         if isinstance(datasets.get("stock_news"), dict)
@@ -44,6 +45,10 @@ def dashboard_readiness(
         "market_signal_status": (
             market_payload.get("status") if market_payload is not None else None
         ),
+        "completed_price_target": price.get("target_date"),
+        "market_signal_universe_as_of": (
+            market_payload.get("universe_as_of") if market_payload is not None else None
+        ),
         "market_signal_execution_model": (
             market_payload.get("execution_model")
             if market_payload is not None
@@ -63,6 +68,14 @@ def dashboard_readiness(
             == "close-confirmed-intraday-trigger-v1"
         )
     )
+    if market_payload is not None and price.get("target_date"):
+        try:
+            target = date.fromisoformat(str(price["target_date"]))
+            signal_date = date.fromisoformat(str(market_payload.get("universe_as_of")))
+        except ValueError:
+            market_ready = False
+        else:
+            market_ready = market_ready and signal_date >= target
     if snapshot_after is not None:
         summary["market_signal_required_after"] = snapshot_after.isoformat()
         generated_raw = summary["market_signal_snapshot_generated_at"]

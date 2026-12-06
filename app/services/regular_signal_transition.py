@@ -456,7 +456,10 @@ def publish_forward_metadata(payload: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
-def collect_forward_session(db: Session, provider, *, now: datetime, universe_limit: int = 150) -> dict[str, Any]:
+def collect_forward_session(
+    db: Session, provider, *, now: datetime, universe_limit: int = 150,
+    retry_unverified: bool = True,
+) -> dict[str, Any]:
     """Backfill the current and recently ranked signal universe."""
     from app.config import get_settings
     from app.services import quant_signals as qs
@@ -496,9 +499,11 @@ def collect_forward_session(db: Session, provider, *, now: datetime, universe_li
     cohort = _load(db, f"{REGULAR_FORWARD_VERSION}:shadow-cohort:100")
     if cohort:
         codes.extend(cohort["codes"])
-    return collect_regular_session_prices(db, provider, codes=sorted(set(codes)), start=REGULAR_FORWARD_START,
-                                          end=completed, observed_at=now, persist=True, max_pairs=250,
-                                          priority_codes=priority_codes)
+    return collect_regular_session_prices(
+        db, provider, codes=sorted(set(codes)), start=REGULAR_FORWARD_START,
+        end=completed, observed_at=now, persist=True, max_pairs=250,
+        priority_codes=priority_codes, retry_unverified=retry_unverified,
+    )
 
 
 def frozen_shadow_cohort(db: Session, *, limit: int, day: date, codes: list[str]) -> dict[str, Any]:

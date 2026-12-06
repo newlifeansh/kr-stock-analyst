@@ -158,6 +158,7 @@ from app.services.market_calendar import (
     is_scheduled_korea_market_session_date,
     latest_completed_korea_market_session_date,
     latest_published_korea_investor_flow_date,
+    previous_scheduled_korea_session,
 )
 from app.services.global_market_assets import (
     GLOBAL_MARKET_DEFINITIONS,
@@ -1142,7 +1143,10 @@ def _refresh_market_quant_signal_snapshot(
             if kis_rest_provider.is_configured() and not reuse_regular_preflight:
                 from app.services.regular_signal_transition import collect_forward_session
 
-                regular = collect_forward_session(db, kis_rest_provider, now=current_time, universe_limit=universe_limit)
+                regular = collect_forward_session(
+                    db, kis_rest_provider, now=current_time, universe_limit=universe_limit,
+                    retry_unverified=False,
+                )
                 logger.info("Regular signal price evidence: state=%s attempted=%s ready=%s bounded=%s unverified=%s",
                             regular.get("state"), regular.get("attempted"), regular.get("ready"),
                             regular.get("bounded"), len(regular.get("unverified", [])))
@@ -1667,12 +1671,17 @@ def _market_quant_signal_snapshot_freshness(
     now: Optional[datetime] = None,
 ) -> dict[str, Any]:
     current = now or datetime.now(KST)
+    missing_closed_session = False
     if not is_korea_market_session_date(current.date(), current):
         # A completed-session signal snapshot remains the canonical view over
         # weekends and exchange holidays.  Requiring a six-hour rebuild when
         # there is no new session leaves an otherwise valid list permanently
         # labelled as refreshing.
         max_age_seconds = MARKET_QUANT_SIGNAL_NON_SESSION_MAX_AGE_SECONDS
+        completed = previous_scheduled_korea_session(current.date())
+        missing_closed_session = bool(
+            completed and str((payload or {}).get("universe_as_of")) != completed.isoformat()
+        )
     else:
         max_age_seconds = (
             MARKET_QUANT_SIGNAL_ACTIVE_MAX_AGE_SECONDS
@@ -1725,6 +1734,7 @@ def _market_quant_signal_snapshot_freshness(
         future_skew_seconds = None
     stale = (
         age_seconds is None
+        or missing_closed_session
         or future_skew_seconds > SNAPSHOT_MAX_FUTURE_SKEW_SECONDS
         or age_seconds > max_age_seconds
     )
@@ -1920,6 +1930,25 @@ def _market_signal_reusable_preflight_key(now: datetime) -> Optional[tuple[date,
     return key if key == _market_signal_regular_preflight_key(now) else None
 
 
+def _market_signal_closed_recovery_due(now: datetime) -> bool:
+    completed = previous_scheduled_korea_session(now.date())
+    if completed is None:
+        return False
+    with SessionLocal() as db:
+        for universe_limit, limit in ((MARKET_SIGNAL_UNIVERSE_LIMIT, 0), (100, 100)):
+            snapshot = load_market_quant_signal_snapshot(
+                db, universe_limit=universe_limit, limit=limit,
+                recent_days=MARKET_SIGNAL_RECENT_DAYS,
+            )
+            if (
+                not snapshot
+                or snapshot.get("execution_model") != EXECUTION_MODEL
+                or str(snapshot.get("universe_as_of")) != completed.isoformat()
+            ):
+                return True
+    return False
+
+
 def _retry_market_quant_signal_regular_evidence() -> None:
     """Retry isolated completed-session prices without blocking candidate scans."""
     if not kis_rest_provider.is_configured():
@@ -2038,9 +2067,19 @@ async def _run_market_quant_signal_refresh_loop(
                 and is_korea_market_session_date(now.date(), now)
                 and last_preopen_refresh_date != now.date()
             )
-            if _quant_signal_quote_refresh_active(now) or premarket_refresh or preopen_refresh:
+            scheduled_refresh = (
+                _quant_signal_quote_refresh_active(now) or premarket_refresh or preopen_refresh
+            )
+            closed_recovery = (
+                not scheduled_refresh
+                and not is_korea_market_session_date(now.date(), now)
+                and await asyncio.to_thread(_market_signal_closed_recovery_due, now)
+            )
+            if scheduled_refresh or closed_recovery:
                 preflight_key = _market_signal_regular_preflight_key(now)
-                reuse_regular_preflight = last_regular_preflight_key == preflight_key
+                reuse_regular_preflight = (
+                    not closed_recovery and last_regular_preflight_key == preflight_key
+                )
                 if not reuse_regular_preflight and regular_evidence_ready is not None:
                     regular_evidence_ready.clear()
                 started_at = time_module.monotonic()
@@ -9152,52 +9191,54 @@ def stock_quant_signals(
             rf"{re.escape(code)} (\d{{4}}-\d{{2}}-\d{{2}}): 검증된 정규장 가격이 없습니다",
             str(exc),
         )
-        if missing_session and missing_session.group(1) == "2026-11-06":
+        gap_date = date.fromisoformat(missing_session.group(1)) if missing_session else None
+        verified = []
+        if gap_date is not None:
             from app.services.regular_session_gap import verified_sessions_around_gap
 
-            gap_date = date(2026, 11, 6)
             verified = verified_sessions_around_gap(db, code, gap_date)
-            if verified:
-                stock = db.get(StockMaster, code)
-                message = (
-                    "2026-11-06 정규장 기록을 제외하고 검증된 날짜의 가격만 표시합니다. "
-                    "매매 순서를 확인하기 전에는 확정 AI 시그널을 표시하지 않습니다."
-                )
-                response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
-                response.headers["Pragma"] = "no-cache"
-                return {
-                    "code": code, "name": stock.name, "market": stock.market,
-                    "sector": stock.sector, "industry": stock.industry,
-                    "as_of": datetime.now(KST),
-                    "strategy_name": "비밀노트 AI 시그널",
-                    "strategy_version": STRATEGY_VERSION,
-                    "execution_model": EXECUTION_MODEL,
-                    "source": "검증된 KRX 정규장 가격 근거",
-                    "signal_source": "verified_session_partial",
-                    "data_rows": len(verified),
-                    "price_through": verified[0]["trade_date"],
-                    "data_state": "incomplete", "data_message": message,
-                    "excluded_session_date": gap_date,
-                    "verified_sessions": verified,
-                    "confirmation": {
-                        "state": "limited", "label": "장중 기록 확인 중",
-                        "available_count": 0, "total_count": 0,
-                        "note": message, "quality_state": "blocked",
-                    },
-                    "current": None, "performance": None,
-                    "events": [], "trades": [], "factors": [],
-                    "disclaimer": "검증된 가격만 표시하며 매매 시그널은 확정하지 않습니다.",
-                }
-        detail = (
-            f"{missing_session.group(1)} 정규장 체결 자료를 재검증 중이므로 AI 시그널을 보류합니다. "
-            "해당 날짜의 매매 순서를 확인하기 전에는 확정 신호를 표시하지 않습니다."
-            if missing_session else
-            "이전 장중 매매 기록을 재검증 중입니다. 확인 전에는 다른 확정 신호를 표시하지 않습니다."
-        )
-        raise HTTPException(
-            status_code=503,
-            detail=detail,
-        ) from exc
+        if verified:
+            message = (
+                f"{gap_date} 정규장 기록을 제외하고 검증된 날짜의 가격만 표시합니다. "
+                "매매 순서를 확인하기 전에는 확정 AI 시그널을 표시하지 않습니다."
+            )
+        elif gap_date is not None:
+            message = (
+                f"{gap_date} 정규장 체결 자료를 재검증 중입니다. "
+                "매매 순서를 확인하기 전에는 확정 신호를 표시하지 않습니다."
+            )
+        else:
+            message = (
+                "이전 장중 매매 기록을 재검증 중입니다. "
+                "확인 전에는 확정 신호를 표시하지 않습니다."
+            )
+        stock = db.get(StockMaster, code)
+        logger.warning("Stock signal evidence unavailable: code=%s excluded_session=%s", code, gap_date)
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+        response.headers["Pragma"] = "no-cache"
+        return {
+            "code": code, "name": stock.name, "market": stock.market,
+            "sector": stock.sector, "industry": stock.industry,
+            "as_of": datetime.now(KST),
+            "strategy_name": "비밀노트 AI 시그널",
+            "strategy_version": STRATEGY_VERSION,
+            "execution_model": EXECUTION_MODEL,
+            "source": "검증된 KRX 정규장 가격 근거",
+            "signal_source": "verified_session_partial" if verified else "regular_replay_pending",
+            "data_rows": len(verified),
+            "price_through": verified[0]["trade_date"] if verified else None,
+            "data_state": "incomplete", "data_message": message,
+            "excluded_session_date": gap_date,
+            "verified_sessions": verified,
+            "confirmation": {
+                "state": "limited", "label": "장중 기록 확인 중",
+                "available_count": 0, "total_count": 0,
+                "note": message, "quality_state": "blocked",
+            },
+            "current": None, "performance": None,
+            "events": [], "trades": [], "factors": [],
+            "disclaimer": "검증된 가격만 표시하며 매매 시그널은 확정하지 않습니다.",
+        }
     if not payload:
         raise HTTPException(status_code=404, detail="Stock not found")
     payload = sanitize_pending_entry_signal_payload(payload)

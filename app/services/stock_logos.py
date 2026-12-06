@@ -10,6 +10,8 @@ from typing import Callable, Optional
 
 import requests
 from sqlalchemy import or_, select
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from app.models import StockLogo, StockMaster
@@ -99,16 +101,40 @@ def fetch_stock_logo(
 
 def store_stock_logo_result(db: Session, result: StockLogoFetchResult) -> StockLogo:
     now = datetime.utcnow()
+    values = {
+        "source_url": result.source_url,
+        "status": result.status,
+        "content_type": result.content_type,
+        "image_data": result.image_data,
+        "checked_at": now,
+        "updated_at": now,
+    }
+    dialect = db.get_bind().dialect.name
+    if dialect in {"postgresql", "sqlite"}:
+        insert = postgresql_insert if dialect == "postgresql" else sqlite_insert
+        db.execute(
+            insert(StockLogo).values(stock_code=result.code, **values).on_conflict_do_update(
+                index_elements=[StockLogo.stock_code],
+                set_=values,
+                where=or_(
+                    StockLogo.status != "ready",
+                    StockLogo.image_data.is_(None),
+                    StockLogo.image_data == b"",
+                ),
+            )
+        )
+        # Another worker may have won the insert while we fetched the image.
+        item = db.get(StockLogo, result.code, populate_existing=True)
+        assert item is not None
+        return item
+
     item = db.get(StockLogo, result.code)
     if item is None:
-        item = StockLogo(stock_code=result.code, source_url=result.source_url)
-    item.source_url = result.source_url
-    item.status = result.status
-    item.content_type = result.content_type
-    item.image_data = result.image_data
-    item.checked_at = now
-    item.updated_at = now
-    db.add(item)
+        item = StockLogo(stock_code=result.code, **values)
+        db.add(item)
+    elif item.status != "ready" or not item.image_data:
+        for key, value in values.items():
+            setattr(item, key, value)
     return item
 
 
@@ -188,18 +214,22 @@ def sync_stock_logos(
             ): code
             for code in codes
         }
-        pending = 0
+        pending: list[StockLogoFetchResult] = []
         for future in as_completed(futures):
             try:
                 result = future.result()
             except Exception:
                 code = futures[future]
                 result = StockLogoFetchResult(code, alphasquare_stock_logo_url(code), "failed")
-            store_stock_logo_result(db, result)
             summary[result.status] += 1
-            pending += 1
-            if pending >= 100:
+            pending.append(result)
+            if len(pending) >= 100:
+                for item in sorted(pending, key=lambda row: row.code):
+                    store_stock_logo_result(db, item)
                 db.commit()
-                pending = 0
-    db.commit()
+                pending.clear()
+        if pending:
+            for item in sorted(pending, key=lambda row: row.code):
+                store_stock_logo_result(db, item)
+            db.commit()
     return summary

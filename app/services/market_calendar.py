@@ -148,6 +148,15 @@ def preceding_korea_session(target: date, sessions: int) -> Optional[date]:
         return None
 
 
+def previous_scheduled_korea_session(target: date) -> Optional[date]:
+    """Return the last scheduled session strictly before a calendar date."""
+    through = (target - timedelta(days=1)).isoformat()
+    try:
+        return _scheduled_krx_calendar().date_to_session(through, direction="previous").date()
+    except (TypeError, ValueError):
+        return None
+
+
 def is_korea_market_session_date(target: date, now: Optional[datetime] = None) -> bool:
     current = _kst_datetime(now)
     if target.weekday() >= 5 or target > current.date():

@@ -102,6 +102,23 @@ def test_dashboard_readiness_waits_for_current_market_signal_snapshot():
         assert actual is expected
 
 
+def test_dashboard_readiness_requires_signals_through_latest_completed_price_date():
+    quality = {
+        "status": "ready",
+        "datasets": {
+            "price": {"state": "ready", "target_date": "2026-12-04"},
+            "news": {"state": "ready"},
+            "stock_news": {"state": "ready", "covered": 100, "total": 100},
+        },
+    }
+    market = {"status": "ready", "execution_model": "close-confirmed-intraday-trigger-v1"}
+    for signal_date, expected in (("2026-12-03", False), (None, False), ("2026-12-04", True)):
+        ready, evidence = dashboard_readiness(quality, {**market, "universe_as_of": signal_date})
+        assert ready is expected
+        assert evidence["completed_price_target"] == "2026-12-04"
+        assert evidence["market_signal_universe_as_of"] == signal_date
+
+
 def test_us_readiness_rejects_schema_upgrade_and_empty_recommendations():
     quant = {
         "status": "ready",

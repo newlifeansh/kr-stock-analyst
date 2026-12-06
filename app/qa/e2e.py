@@ -367,6 +367,7 @@ def _stock_contract(
         "signal_replay_pending": signal_replay_pending,
         "signal_failure_detail": signal_detail if signal_replay_pending else None,
         "signal_data_state": signal.get("data_state"),
+        "signal_source": signal.get("signal_source"),
         "excluded_session_date": signal.get("excluded_session_date"),
         "verified_sessions": signal.get("verified_sessions"),
         "signal_as_of": signal.get("as_of"),
@@ -4012,14 +4013,16 @@ def run_e2e_checks(
                             })"""
                         )
                     elif (
-                        stock["code"] == "005930"
-                        and stock.get("signal_data_state") == "incomplete"
-                        and stock.get("excluded_session_date") == "2026-11-06"
+                        stock.get("signal_data_state") == "incomplete"
+                        and stock.get("signal_source") in {
+                            "verified_session_partial", "regular_replay_pending",
+                        }
                     ):
                         verified = stock.get("verified_sessions") or []
-                        if not verified or any(
-                            row.get("trade_date") == "2026-11-06"
-                            for row in verified
+                        excluded = stock.get("excluded_session_date")
+                        if (
+                            bool(verified) != (stock["signal_source"] == "verified_session_partial")
+                            or any(row.get("trade_date") == excluded for row in verified)
                         ):
                             raise QaFailure(
                                 "검증된 가격 목록에 제외 날짜가 있거나 확인된 날짜가 없습니다.",
@@ -4033,14 +4036,21 @@ def run_e2e_checks(
                               const panel = document.querySelector('#quant-verified-sessions');
                               const rows = [...document.querySelectorAll('#quant-verified-list .quant-verified-row')];
                               return payload?.data_state === 'incomplete'
-                                && payload.excluded_session_date === '2026-11-06'
+                                && payload.excluded_session_date === expected.excluded
                                 && payload.current == null
-                                && status && !status.hidden && status.textContent.includes('2026-11-06')
-                                && panel && !panel.hidden && rows.length === expected
-                                && rows.every(row => !row.textContent.includes('2026.11.06'))
+                                && payload.performance == null
+                                && payload.events.length === 0
+                                && status && !status.hidden
+                                && status.textContent.includes('표시하지 않습니다')
+                                && (!expected.excluded || status.textContent.includes(expected.excluded))
+                                && panel && panel.hidden === (expected.count === 0)
+                                && rows.length === expected.count
+                                && (!expected.excluded || rows.every(
+                                  row => !row.textContent.includes(expected.excluded.replaceAll('-', '.'))
+                                ))
                                 && document.querySelector('#quant-signal-content')?.hidden;
                             }""",
-                            arg=len(verified),
+                            arg={"excluded": excluded, "count": len(verified)},
                             stage=f"{stock['code']} 검증 날짜만 표시하는 AI 화면",
                             timeout_ms=int(timeout * 1000),
                         )
@@ -4347,9 +4357,10 @@ def run_e2e_checks(
                 storage_state=storage_state,
                 share_id=share_id,
                 allowed_http_failures=(
-                    {(503, "/stocks/069500/quant-signals")}
-                    if etf.get("signal_replay_pending")
-                    else set()
+                    {
+                        (503, f"/stocks/{stock['code']}/quant-signals")
+                        for stock in (samsung, etf) if stock.get("signal_replay_pending")
+                    }
                 ),
             )
             results.append(stock_result)

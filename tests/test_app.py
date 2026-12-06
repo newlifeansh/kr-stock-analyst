@@ -1735,6 +1735,53 @@ def test_market_signal_refreshes_completed_close_once_before_open(monkeypatch):
 
 
 @pytest.mark.qa_gate
+def test_market_signal_refresh_recovers_only_missing_completed_session_on_weekend(monkeypatch):
+    from app import main as main_module
+
+    weekend = datetime(2026, 12, 6, 12, 0, tzinfo=ZoneInfo("Asia/Seoul"))
+    dates = {main_module.MARKET_SIGNAL_UNIVERSE_LIMIT: "2026-12-04", 100: "2026-12-03"}
+    scans = []
+    pauses = []
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return weekend.astimezone(tz) if tz else weekend.replace(tzinfo=None)
+
+    async def run_inline(function, *args, **kwargs):
+        return function(*args, **kwargs)
+
+    async def advance(seconds):
+        pauses.append(seconds)
+        if len(pauses) == 2:
+            raise asyncio.CancelledError
+
+    def refresh(**kwargs):
+        scans.append(kwargs)
+        dates[100] = "2026-12-04"
+        return {"status": "ready", "snapshot_generated_at": weekend.isoformat()}
+
+    monkeypatch.setattr(main_module, "datetime", FixedDatetime)
+    monkeypatch.setattr(main_module, "SessionLocal", lambda: nullcontext(object()))
+    monkeypatch.setattr(
+        main_module, "load_market_quant_signal_snapshot",
+        lambda _db, *, universe_limit, **_kwargs: {
+            "execution_model": main_module.EXECUTION_MODEL,
+            "universe_as_of": dates[universe_limit],
+        },
+    )
+    monkeypatch.setattr(main_module, "_refresh_market_quant_signal_views_snapshot", refresh)
+    monkeypatch.setattr(main_module.asyncio, "to_thread", run_inline)
+    monkeypatch.setattr(main_module.asyncio, "sleep", advance)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(main_module._run_market_quant_signal_refresh_loop())
+
+    assert scans == [{"refresh_detail": True, "reuse_regular_preflight": False}]
+    assert pauses == [300, 300]
+
+
+@pytest.mark.qa_gate
 def test_market_quant_signal_detail_worker_uses_separate_scope(monkeypatch):
     from app import main as main_module
 
@@ -3138,7 +3185,8 @@ def test_market_signal_snapshot_freshness_uses_session_specific_limits(monkeypat
         lambda *_args, **_kwargs: False,
     )
     holiday_fresh_payload = {
-        "snapshot_generated_at": (holiday_now - timedelta(days=2)).isoformat()
+        "snapshot_generated_at": (holiday_now - timedelta(days=2)).isoformat(),
+        "universe_as_of": "2026-08-21",
     }
     holiday_stale_payload = {
         "snapshot_generated_at": (
@@ -3146,7 +3194,8 @@ def test_market_signal_snapshot_freshness_uses_session_specific_limits(monkeypat
             - timedelta(
                 seconds=main_module.MARKET_QUANT_SIGNAL_NON_SESSION_MAX_AGE_SECONDS + 1
             )
-        ).isoformat()
+        ).isoformat(),
+        "universe_as_of": "2026-08-21",
     }
     holiday_freshness = main_module._market_quant_signal_snapshot_freshness(
         holiday_fresh_payload, holiday_now
@@ -3158,6 +3207,9 @@ def test_market_signal_snapshot_freshness_uses_session_specific_limits(monkeypat
     )
     assert main_module._market_quant_signal_snapshot_freshness(
         holiday_stale_payload, holiday_now
+    )["snapshot_state"] == "stale"
+    assert main_module._market_quant_signal_snapshot_freshness(
+        {**holiday_fresh_payload, "universe_as_of": "2026-08-20"}, holiday_now
     )["snapshot_state"] == "stale"
 
 
