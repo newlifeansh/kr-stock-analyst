@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       target:
-        description: "Read current production data or explicitly start isolated staging"
+        description: "Check production or run enabled staging diagnostics"
         type: choice
         options: [production, staging]
         default: production
@@ -18,7 +18,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.event_name == 'workflow_dispatch' && inputs.target == 'staging' && 'domestic-staging-runtime' || 'qa-data-signal-production' }}
+  group: ${{ github.event_name == 'workflow_dispatch' && inputs.target == 'staging' && vars.QA_STAGING_DIAGNOSTICS_ENABLED == 'true' && 'domestic-staging-runtime' || 'qa-data-signal-production' }}
   cancel-in-progress: false
 
 env:
@@ -26,7 +26,7 @@ env:
 
 jobs:
   live_production:
-    if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.target != 'staging') }}
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.target == 'staging' && vars.QA_STAGING_DIAGNOSTICS_ENABLED == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -43,6 +43,9 @@ jobs:
           cache: pip
       - name: Install project and QA dependencies
         run: pip install -e '.[qa,mcp]'
+      - name: Record the selected QA target
+        if: inputs.target == 'staging'
+        run: echo 'Staging diagnostics are disabled. This run checks production.' >> "$GITHUB_STEP_SUMMARY"
       - name: Run read-only production checks
         run: |
           test -n "$QA_BASE_URL"
@@ -61,7 +64,7 @@ jobs:
           retention-days: 30
 
   live_staging:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.target == 'staging' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.target == 'staging' && vars.QA_STAGING_DIAGNOSTICS_ENABLED == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 50
     strategy:
@@ -129,7 +132,7 @@ jobs:
           retention-days: 30
 
   shutdown_staging:
-    if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.target == 'staging' }}
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.target == 'staging' && vars.QA_STAGING_DIAGNOSTICS_ENABLED == 'true' }}
     needs: live_staging
     runs-on: ubuntu-latest
     timeout-minutes: 15

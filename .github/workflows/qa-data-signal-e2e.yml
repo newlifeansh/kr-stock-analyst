@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       target:
-        description: "Check the running production dashboard or explicitly start isolated staging"
+        description: "Check production or run enabled staging diagnostics"
         type: choice
         options: [production, staging]
         default: production
@@ -13,11 +13,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ inputs.target == 'staging' && 'domestic-staging-runtime' || 'qa-data-signal-production-e2e' }}
+  group: ${{ inputs.target == 'staging' && vars.QA_STAGING_DIAGNOSTICS_ENABLED == 'true' && 'domestic-staging-runtime' || 'qa-data-signal-production-e2e' }}
   cancel-in-progress: false
 
 env:
   QA_US_SERVICE_ENABLED: ${{ vars.US_MARKET_SERVICE_ENABLED == 'true' }}
+  QA_STAGING_ACTIVE: ${{ inputs.target == 'staging' && vars.QA_STAGING_DIAGNOSTICS_ENABLED == 'true' }}
 
 jobs:
   e2e:
@@ -27,10 +28,10 @@ jobs:
       fail-fast: false
       matrix:
         surface: ${{ fromJSON(vars.US_MARKET_SERVICE_ENABLED == 'true' && '["dashboard","us"]' || '["dashboard"]') }}
-    environment: ${{ inputs.target == 'staging' && 'staging' || 'production' }}
+    environment: ${{ inputs.target == 'staging' && vars.QA_STAGING_DIAGNOSTICS_ENABLED == 'true' && 'staging' || 'production' }}
     env:
-      QA_BASE_URL: ${{ vars[inputs.target == 'staging' && (matrix.surface == 'us' && 'US_STAGING_BASE_URL' || 'DASHBOARD_STAGING_BASE_URL') || 'PRODUCTION_BASE_URL'] }}
-      QA_BROWSER_SURFACE: ${{ inputs.target != 'staging' && matrix.surface == 'us' && 'us-gateway' || matrix.surface }}
+      QA_BASE_URL: ${{ vars[inputs.target == 'staging' && vars.QA_STAGING_DIAGNOSTICS_ENABLED == 'true' && (matrix.surface == 'us' && 'US_STAGING_BASE_URL' || 'DASHBOARD_STAGING_BASE_URL') || 'PRODUCTION_BASE_URL'] }}
+      QA_BROWSER_SURFACE: ${{ !(inputs.target == 'staging' && vars.QA_STAGING_DIAGNOSTICS_ENABLED == 'true') && matrix.surface == 'us' && 'us-gateway' || matrix.surface }}
       QA_DASHBOARD_INVITE_CODE: ${{ secrets.DASHBOARD_INVITE_CODE }}
       QA_DASHBOARD_SHARE_ID: qa-automation
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
@@ -50,11 +51,14 @@ jobs:
         run: |
           pip install -e '.[qa,mcp]'
           playwright install chromium
+      - name: Record the selected QA target
+        if: inputs.target == 'staging' && env.QA_STAGING_ACTIVE != 'true'
+        run: echo 'Staging diagnostics are disabled. This run checks production.' >> "$GITHUB_STEP_SUMMARY"
       - name: Install Railway CLI for staging startup or invite lookup
-        if: inputs.target == 'staging' || env.QA_DASHBOARD_INVITE_CODE == ''
+        if: env.QA_STAGING_ACTIVE == 'true' || env.QA_DASHBOARD_INVITE_CODE == ''
         run: npm install --global @railway/cli@5.45.7
       - name: Resolve production invite code for browser verification
-        if: inputs.target != 'staging' && env.QA_DASHBOARD_INVITE_CODE == ''
+        if: env.QA_STAGING_ACTIVE != 'true' && env.QA_DASHBOARD_INVITE_CODE == ''
         env:
           PRODUCTION_RAILWAY_PROJECT_ID: ${{ vars.PRODUCTION_RAILWAY_PROJECT_ID }}
           PRODUCTION_RAILWAY_WEB_SERVICE: ${{ vars.PRODUCTION_RAILWAY_WEB_SERVICE }}
@@ -67,14 +71,14 @@ jobs:
           echo "::add-mask::$invite_code"
           echo "QA_DASHBOARD_INVITE_CODE=$invite_code" >> "$GITHUB_ENV"
       - name: Start selected staging for browser QA
-        if: inputs.target == 'staging'
+        if: env.QA_STAGING_ACTIVE == 'true'
         run: |
           RAILWAY_RESUME_IMAGE_REF="$(./scripts/railway_staging_runtime.sh pin)"
           export RAILWAY_RESUME_IMAGE_REF
           test -n "$RAILWAY_RESUME_IMAGE_REF"
           ./scripts/railway_staging_runtime.sh up
       - name: Wait for staging data after the collector starts
-        if: inputs.target == 'staging'
+        if: env.QA_STAGING_ACTIVE == 'true'
         run: >-
           python -m app.qa.release_data_readiness
           --surface "${{ matrix.surface }}"
@@ -113,7 +117,7 @@ jobs:
           retention-days: 30
 
   shutdown_staging:
-    if: ${{ always() && inputs.target == 'staging' }}
+    if: ${{ always() && inputs.target == 'staging' && vars.QA_STAGING_DIAGNOSTICS_ENABLED == 'true' }}
     needs: e2e
     runs-on: ubuntu-latest
     timeout-minutes: 15
