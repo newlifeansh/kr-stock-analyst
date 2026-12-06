@@ -448,6 +448,7 @@ def test_staging_targets_and_qa_evidence_are_separate_for_both_products() -> Non
         "schedule": "read-only production dashboard and US only when US_MARKET_SERVICE_ENABLED is true",
         "manual": "live and browser QA check production unless the request selects staging and the repository enables QA_STAGING_DIAGNOSTICS_ENABLED",
         "staging_readiness": "wait up to 1200 seconds for ready data through the completed price session, and retain the readiness report if the checks cannot start",
+        "holiday_recovery": "refresh a missing completed KRX session in canonical and Top100 snapshots, then stop recovery once both dates match",
         "production_mutation": False,
     }
 
