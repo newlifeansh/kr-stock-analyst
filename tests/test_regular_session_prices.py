@@ -886,6 +886,53 @@ def test_regular_backfill_redacts_source_errors_and_keeps_failures_visible(db):
     assert "do-not-export" not in json.dumps(result)
 
 
+def test_cold_backfill_resumes_unattempted_pairs_after_provider_exception(db):
+    from types import SimpleNamespace
+    calls = []
+
+    def fetch(code, _day):
+        calls.append(code)
+        if code == "000660":
+            raise RuntimeError("confidential provider diagnostics")
+        return {"rows": minute_rows()}
+
+    provider = SimpleNamespace(fetch_regular_session_data=fetch)
+    kwargs = dict(codes=["000660", "005930"], start=DAY, end=DAY, persist=True, max_pairs=1)
+    first = rsp.collect_regular_session_prices(db, provider, observed_at=OBSERVED, **kwargs)
+    second = rsp.collect_regular_session_prices(
+        db, provider, observed_at=OBSERVED + timedelta(minutes=2), **kwargs,
+    )
+
+    assert calls == ["000660", "005930"]
+    assert first["deferred"] == 1
+    assert second["deferred"] == 0 and second["ready"] == 1
+    assert second["unverified"][0]["reason"] == "retry_cooldown"
+    retry = db.scalar(select(SignalSessionPrice).where(SignalSessionPrice.state == rsp.COLLECTION_RETRY_STATE))
+    assert retry is not None and "confidential" not in retry.payload
+
+
+def test_publication_preflight_prioritizes_unattempted_pairs_over_old_failures(db):
+    from types import SimpleNamespace
+    bad = rsp.regular_session_evidence("000660", DAY, [], observed_at=OBSERVED)
+    rsp.store_regular_session_evidence(db, bad, observed_at=OBSERVED)
+    db.commit()
+    calls = []
+
+    def fetch(code, _day):
+        calls.append(code)
+        return {"rows": minute_rows()}
+
+    result = rsp.collect_regular_session_prices(
+        db, SimpleNamespace(fetch_regular_session_data=fetch),
+        codes=["000660", "005930"], start=DAY, end=DAY,
+        observed_at=OBSERVED + timedelta(hours=1), persist=True,
+        max_pairs=1, retry_unverified=False,
+    )
+    assert calls == ["005930"]
+    assert result["deferred"] == 0 and result["ready"] == 1
+    assert result["unverified"][0]["reason"] == "background_retry"
+
+
 def test_regular_backfill_prioritizes_old_unverified_session_under_pair_cap(db):
     from types import SimpleNamespace
 

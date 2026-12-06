@@ -4193,8 +4193,13 @@ def test_stock_signal_detail_fails_closed_when_published_minute_path_cannot_repl
     app.dependency_overrides[get_db] = override_db
     try:
         response = TestClient(app).get("/stocks/005930/quant-signals")
-        assert response.status_code == 503
-        assert "재검증 중" in response.json()["detail"]
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["signal_source"] == "regular_replay_pending"
+        assert payload["data_state"] == "incomplete"
+        assert payload["current"] is None and payload["performance"] is None
+        assert payload["trades"] == payload["events"] == []
+        assert "재검증 중" in payload["data_message"]
     finally:
         app.dependency_overrides.pop(get_db, None)
         db.close()
@@ -4221,17 +4226,22 @@ def test_stock_signal_detail_names_missing_regular_session_without_claiming_a_si
     app.dependency_overrides[get_db] = override_db
     try:
         response = TestClient(app).get("/stocks/005930/quant-signals")
-        assert response.status_code == 503
-        assert "2026-11-06" in response.json()["detail"]
-        assert "재검증 중" in response.json()["detail"]
-        assert "확정 신호를 표시하지 않습니다" in response.json()["detail"]
-        assert "005930" not in response.json()["detail"]
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["excluded_session_date"] == "2026-11-06"
+        assert "2026-11-06" in payload["data_message"]
+        assert "재검증 중" in payload["data_message"]
+        assert "확정 신호를 표시하지 않습니다" in payload["data_message"]
+        assert "005930" not in payload["data_message"]
+        assert payload["verified_sessions"] == []
+        assert response.headers["cache-control"].startswith("no-store")
     finally:
         app.dependency_overrides.pop(get_db, None)
         db.close()
 
 
-def test_stock_signal_detail_exposes_only_other_verified_sessions_for_november_gap(monkeypatch):
+@pytest.mark.parametrize("gap", ["2026-11-06", "2026-11-05"])
+def test_stock_signal_detail_exposes_only_other_verified_sessions_for_november_gap(monkeypatch, gap):
     from app.services.regular_session_prices import regular_session_evidence, store_regular_session_evidence
     from tests.test_regular_session_prices import minute_rows
 
@@ -4260,7 +4270,7 @@ def test_stock_signal_detail_exposes_only_other_verified_sessions_for_november_g
         main, "load_reference_quant_signal_payload",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(
             quant_signals.UnverifiedIntradayPathError(
-                "005930 2026-11-06: 검증된 정규장 가격이 없습니다"
+                f"005930 {gap}: 검증된 정규장 가격이 없습니다"
             )
         ),
     )
@@ -4270,19 +4280,19 @@ def test_stock_signal_detail_exposes_only_other_verified_sessions_for_november_g
         assert response.status_code == 200
         payload = response.json()
         assert payload["data_state"] == "incomplete"
-        assert payload["excluded_session_date"] == "2026-11-06"
+        assert payload["excluded_session_date"] == gap
         assert [row["trade_date"] for row in payload["verified_sessions"]] == ["2026-11-10", "2026-11-09"]
         assert payload["price_through"] == "2026-11-10"
         assert payload["current"] is None and payload["performance"] is None
         assert payload["events"] == payload["trades"] == []
-        assert "2026-11-06" in payload["data_message"]
+        assert gap in payload["data_message"]
         assert response.headers["cache-control"].startswith("no-store")
     finally:
         app.dependency_overrides.pop(get_db, None)
         db.close()
 
 
-def test_stock_signal_detail_does_not_apply_november_exception_to_another_date(monkeypatch):
+def test_stock_signal_detail_holds_other_dates_without_verified_prices(monkeypatch):
     db = _session()
     db.add(_stock("005930"))
     db.commit()
@@ -4303,8 +4313,11 @@ def test_stock_signal_detail_does_not_apply_november_exception_to_another_date(m
     app.dependency_overrides[get_db] = override_db
     try:
         response = TestClient(app).get("/stocks/005930/quant-signals")
-        assert response.status_code == 503
-        assert "2026-11-05" in response.json()["detail"]
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["excluded_session_date"] == "2026-11-05"
+        assert payload["signal_source"] == "regular_replay_pending"
+        assert "2026-11-05" in payload["data_message"]
     finally:
         app.dependency_overrides.pop(get_db, None)
         db.close()

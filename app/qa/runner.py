@@ -466,6 +466,7 @@ PYTEST_QA_CASE_TESTS: dict[str, tuple[str, ...]] = {
     "SIG-KR-SCOPE-001": (
         "tests.test_app.test_market_feed_web_waits_for_collector_on_managed_scopes",
         "tests.test_release_data_readiness.test_dashboard_readiness_waits_for_current_market_signal_snapshot",
+        "tests.test_release_data_readiness.test_dashboard_readiness_requires_signals_through_latest_completed_price_date",
         "tests.test_app.test_market_quant_signal_views_share_one_live_quote_scan",
         "tests.test_app.test_market_quant_signal_detail_worker_uses_separate_scope",
     ),
@@ -498,6 +499,7 @@ PYTEST_QA_CASE_TESTS: dict[str, tuple[str, ...]] = {
         "tests.test_regular_session_prices.test_dated_regular_source_does_not_relabel_wrong_dates",
         "tests.test_regular_session_prices.test_regular_backfill_is_scoped_resumable_and_does_not_publish",
         "tests.test_regular_session_prices.test_regular_backfill_redacts_source_errors_and_keeps_failures_visible",
+        "tests.test_regular_session_prices.test_cold_backfill_resumes_unattempted_pairs_after_provider_exception",
         "tests.test_regular_session_prices.test_regular_turnover_accepts_observed_day_boundary_not_assumed_zero",
         "tests.test_regular_session_prices.test_dated_regular_source_records_previous_day_rollover_separately",
         "tests.test_regular_session_prices.test_delayed_first_trade_still_requests_explicit_preopen_boundary",
@@ -777,6 +779,8 @@ PYTEST_QA_CASE_TESTS: dict[str, tuple[str, ...]] = {
         "test_live_intraday_malformed_empty_response_is_not_retried",
     ),
     "DATA-COM-005": (
+        "tests.test_app.test_market_signal_refresh_recovers_only_missing_completed_session_on_weekend",
+        "tests.test_app.test_market_signal_snapshot_freshness_uses_session_specific_limits",
         "tests.test_railway_staging_runtime.test_staging_status_rate_limit_recovers_but_persistent_failure_keeps_db",
         "tests.test_railway_staging_runtime.test_scheduled_qa_pins_existing_immutable_staging_pair_without_mutation",
         "tests.test_railway_staging_runtime.test_staging_scale_clears_legacy_regions_for_the_selected_apps",
@@ -1096,14 +1100,16 @@ PYTEST_QA_CASE_TESTS: dict[str, tuple[str, ...]] = {
         "tests.test_regular_session_prices.test_gap_summary_excludes_unverified_day_and_tampered_other_date",
         "tests.test_app.test_regular_evidence_retry_window_includes_premarket_but_not_closed_market",
         "tests.test_quant_signals.test_stock_signal_detail_names_missing_regular_session_without_claiming_a_signal",
-        "tests.test_quant_signals.test_stock_signal_detail_exposes_only_other_verified_sessions_for_november_gap",
-        "tests.test_quant_signals.test_stock_signal_detail_does_not_apply_november_exception_to_another_date",
+        "tests.test_quant_signals.test_stock_signal_detail_exposes_only_other_verified_sessions_for_november_gap[2026-11-05]",
+        "tests.test_quant_signals.test_stock_signal_detail_exposes_only_other_verified_sessions_for_november_gap[2026-11-06]",
+        "tests.test_quant_signals.test_stock_signal_detail_holds_other_dates_without_verified_prices",
         "tests.test_app.test_domestic_signal_detail_503_hides_old_content_and_explains_hold",
         "tests.test_app.test_domestic_signal_detail_503_reads_safe_server_reason",
         "tests.test_app.test_domestic_signal_gap_shows_only_verified_sessions_and_hides_ready_panel",
         "tests.test_public_signal.test_public_gap_payload_keeps_verified_prices_and_date_warning_without_signals",
     ),
     "DATA-KR-REGULAR-PRIORITY-001": (
+        "tests.test_regular_session_prices.test_publication_preflight_prioritizes_unattempted_pairs_over_old_failures",
         "tests.test_regular_session_prices."
         "test_regular_backfill_prioritizes_representative_symbol_history_under_pair_cap",
         "tests.test_regular_signal_transition."

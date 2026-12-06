@@ -13,12 +13,15 @@ from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 import json
 from threading import Lock
+from time import monotonic
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
 import zlib
 
 from sqlalchemy import func, inspect, select
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from app.models import DailyPrice, SignalSessionPrice
@@ -31,6 +34,7 @@ KST = ZoneInfo("Asia/Seoul")
 REGULAR_PRICE_BASIS = "krx-regular-session-v4-candidate"
 REGULAR_PRICE_EFFECTIVE_DATE = date(2026, 9, 14)
 REGULAR_PRICE_SOURCE = "kis_dated_minutes:FHKST03010230:J"
+COLLECTION_RETRY_STATE = "collection_retry"
 _VALIDATED_EVIDENCE_CACHE_MAX_BYTES = 64 * 1024 * 1024
 _validated_evidence_cache: OrderedDict[tuple[Any, ...], bytes] = OrderedDict()
 _validated_evidence_cache_bytes = 0
@@ -1366,14 +1370,52 @@ def store_regular_session_evidence(
         "evidence": evidence,
         "legacy_display_price_at_capture": {key: getattr(legacy, key) for key in PRICE_FIELDS} if legacy is not None else None,
     }
-    record = SignalSessionPrice(
-        code=evidence["code"], trade_date=date.fromisoformat(evidence["trade_date"]),
-        basis_version=REGULAR_PRICE_BASIS, evidence_hash=digest, state=evidence["state"],
-        payload=_json(envelope), observed_at=observed_at.astimezone(timezone.utc).replace(tzinfo=None),
+    return _append_session_price_record(
+        db,
+        code=evidence["code"],
+        trade_date=date.fromisoformat(evidence["trade_date"]),
+        evidence_hash=digest,
+        state=evidence["state"],
+        payload=_json(envelope),
+        observed_at=observed_at.astimezone(timezone.utc).replace(tzinfo=None),
     )
-    db.add(record)
-    db.flush()
-    return record
+
+
+def _append_session_price_record(
+    db: Session, *, code: str, trade_date: date, evidence_hash: str,
+    state: str, payload: str, observed_at: datetime,
+) -> SignalSessionPrice:
+    values = dict(
+        code=code, trade_date=trade_date, basis_version=REGULAR_PRICE_BASIS,
+        evidence_hash=evidence_hash, state=state, payload=payload, observed_at=observed_at,
+    )
+    dialect = db.get_bind().dialect.name
+    if dialect not in {"postgresql", "sqlite"}:
+        record = SignalSessionPrice(**values)
+        db.add(record)
+        db.flush()
+        return record
+    insert = postgresql_insert if dialect == "postgresql" else sqlite_insert
+    db.execute(insert(SignalSessionPrice).values(**values).on_conflict_do_nothing(
+        index_elements=["code", "trade_date", "basis_version", "evidence_hash"],
+    ))
+    return db.scalars(select(SignalSessionPrice).filter_by(
+        code=code, trade_date=trade_date, basis_version=REGULAR_PRICE_BASIS,
+        evidence_hash=evidence_hash,
+    )).one()
+
+
+def _record_collection_retry(
+    db: Session, code: str, day: date, observed_at: datetime, reason: str,
+) -> None:
+    # Keep transport failures and repeated identical failures in a compact
+    # append-only record. Validated price readers never select this state.
+    stamp = observed_at.astimezone(timezone.utc).replace(tzinfo=None)
+    payload = _json({"kind": COLLECTION_RETRY_STATE, "at": stamp.isoformat(), "reason": reason})
+    _append_session_price_record(
+        db, code=code, trade_date=day, evidence_hash=sha256(payload.encode()).hexdigest(),
+        state=COLLECTION_RETRY_STATE, payload=payload, observed_at=stamp,
+    )
 
 
 def load_regular_session_evidence(
@@ -1395,16 +1437,23 @@ def iter_regular_session_evidence(
     if not inspect(db.connection()).has_table(SignalSessionPrice.__tablename__):
         raise UnverifiedRegularSessionPrice("정규장 가격 근거 테이블이 없습니다")
     states = ("ready", "bounded") if allow_bounded else ("ready",)
+    records_by_date = _read_session_price_records(db, code, trade_dates, states)
+    for trade_date in trade_dates:
+        yield trade_date, _validate_regular_session_records(
+            records_by_date.get(trade_date, []), code, trade_date, states,
+        )
+
+
+def _read_session_price_records(
+    db: Session, code: str, trade_dates: Sequence[date], states: tuple[str, ...],
+) -> dict[date, list[SignalSessionPrice]]:
     records_by_date: dict[date, list[SignalSessionPrice]] = {}
     for record in db.scalars(select(SignalSessionPrice).where(
         SignalSessionPrice.code == code, SignalSessionPrice.trade_date.in_(trade_dates),
         SignalSessionPrice.basis_version == REGULAR_PRICE_BASIS, SignalSessionPrice.state.in_(states),
     ).order_by(SignalSessionPrice.id)):
         records_by_date.setdefault(record.trade_date, []).append(record)
-    for trade_date in trade_dates:
-        yield trade_date, _validate_regular_session_records(
-            records_by_date.get(trade_date, []), code, trade_date, states,
-        )
+    return records_by_date
 
 
 def _validate_regular_session_records(
@@ -1511,6 +1560,7 @@ def collect_regular_session_prices(
     db: Session, provider: Any, *, codes: list[str], start: date, end: date,
     observed_at: datetime, persist: bool = False, max_pairs: int = 250,
     priority_codes: list[str] | None = None,
+    retry_unverified: bool = True,
 ) -> dict[str, Any]:
     """Bounded, resumable sidecar backfill; never publishes signals or pushes.
 
@@ -1544,6 +1594,7 @@ def collect_regular_session_prices(
     # when the current cohort grows. Retry recorded failures first, while
     # spacing provider attempts so an unchanged bad session cannot monopolize
     # the next pass or exhaust the dated-chart API.
+    started_at = monotonic()
     retry_cutoff = observed_at.astimezone(timezone.utc).replace(tzinfo=None) - timedelta(minutes=30)
     last_unverified = {
         (code, day): latest
@@ -1557,7 +1608,7 @@ def collect_regular_session_prices(
                 SignalSessionPrice.trade_date >= start,
                 SignalSessionPrice.trade_date <= end,
                 SignalSessionPrice.basis_version == REGULAR_PRICE_BASIS,
-                SignalSessionPrice.state == "unverified",
+                SignalSessionPrice.state.in_(("unverified", COLLECTION_RETRY_STATE)),
             ).group_by(SignalSessionPrice.code, SignalSessionPrice.trade_date)
         )
     } if active_codes and has_table else {}
@@ -1574,24 +1625,31 @@ def collect_regular_session_prices(
         "ready": 0, "already_ready": 0, "bounded": 0, "already_bounded": 0, "unverified": [], "deferred": 0,
         "signal_publication": False, "history_overwrite": False, "notifications_sent": 0,
     }
+    stored_states: dict[tuple[str, date], str] = {}
+    if has_table and session_days:
+        accepted_states = ("ready", "bounded")
+        for code in active_codes:
+            for day, records in _read_session_price_records(db, code, session_days, accepted_states).items():
+                try:
+                    prior = _validate_regular_session_records(records, code, day, accepted_states)
+                except UnverifiedRegularSessionPrice:
+                    stored_states[code, day] = "conflict"
+                else:
+                    stored_states[code, day] = prior["state"]
+
     for code, day in pairs:
-        try:
-            prior = load_regular_session_evidence(db, code, day, allow_bounded=True)
-        except UnverifiedRegularSessionPrice:
-            existing_ready = db.scalar(select(SignalSessionPrice.id).where(
-                SignalSessionPrice.code == code, SignalSessionPrice.trade_date == day,
-                SignalSessionPrice.basis_version == REGULAR_PRICE_BASIS, SignalSessionPrice.state.in_(("ready", "bounded")),
-            ).limit(1)) if has_table else None
-            if existing_ready is not None:
-                report["unverified"].append({"code": code, "trade_date": day.isoformat(), "reason": "stored_evidence_conflict_or_corruption"})
-                continue
-        else:
-            report["already_ready" if prior["state"] == "ready" else "already_bounded"] += 1
+        stored_state = stored_states.get((code, day))
+        if stored_state == "conflict":
+            report["unverified"].append({"code": code, "trade_date": day.isoformat(), "reason": "stored_evidence_conflict_or_corruption"})
+            continue
+        if stored_state is not None:
+            report[f"already_{stored_state}"] += 1
             continue
         last_attempt = last_unverified.get((code, day))
-        if last_attempt is not None and last_attempt >= retry_cutoff:
+        if last_attempt is not None and (not retry_unverified or last_attempt >= retry_cutoff):
             report["unverified"].append({
-                "code": code, "trade_date": day.isoformat(), "reason": "retry_cooldown",
+                "code": code, "trade_date": day.isoformat(),
+                "reason": "retry_cooldown" if last_attempt >= retry_cutoff else "background_retry",
             })
             continue
         if report["attempted"] >= max_pairs:
@@ -1605,6 +1663,10 @@ def collect_regular_session_prices(
             # Provider errors can contain credential-bearing URLs; never export
             # their text to a CLI report or public diagnostic.
             report["unverified"].append({"code": code, "trade_date": day.isoformat(), "reason": "source_unavailable", "error_type": type(exc).__name__})
+            if persist:
+                finished_at = observed_at + timedelta(seconds=monotonic() - started_at)
+                _record_collection_retry(db, code, day, finished_at, "source_unavailable")
+                db.commit()
             continue
         if result["state"] == "unverified" and result.get("reason") in {
             "closing source conflicts with KIS pre-auction OHLC",
@@ -1637,6 +1699,9 @@ def collect_regular_session_prices(
                 result = stable[1]
         if persist:
             store_regular_session_evidence(db, result, observed_at=observed_at)
+            if result["state"] == "unverified":
+                finished_at = observed_at + timedelta(seconds=monotonic() - started_at)
+                _record_collection_retry(db, code, day, finished_at, "unverified_price_evidence")
             db.commit()
         if result["state"] == "ready":
             report["ready"] += 1

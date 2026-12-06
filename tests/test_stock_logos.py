@@ -25,6 +25,7 @@ from app.services.stock_logos import (
     fallback_stock_logo_bytes,
     fetch_stock_logo,
     normalize_stock_logo_code,
+    store_stock_logo_result,
     sync_stock_logos,
 )
 from app.services.us_market import US_EQUITY_UNIVERSE
@@ -133,6 +134,27 @@ def test_missing_logo_is_negative_cached_until_retry_window() -> None:
     assert ensure_stock_logo(db, "005930", fetcher=fetcher) is None
     assert calls == 1
     assert db.get(StockLogo, "005930").status == "missing"
+
+
+def test_logo_web_and_collector_insert_same_symbol_without_losing_ready_logo(tmp_path) -> None:
+    engine = create_engine(f"sqlite:///{tmp_path / 'logos.db'}")
+    Base.metadata.create_all(bind=engine)
+    session = sessionmaker(bind=engine)
+    code = "760027"
+    image = PNG_SIGNATURE + b"collected-image"
+    with session() as web:
+        add_stock(web, code, "로고 동시 수집 종목")
+
+        def fetch_while_collector_saves(*_args, **_kwargs):
+            with session() as collector:
+                ready = fetch_stock_logo(code, fetcher=lambda *_a, **_kw: FakeResponse(200, image))
+                store_stock_logo_result(collector, ready)
+                collector.commit()
+            return FakeResponse(404)
+
+        item = ensure_stock_logo(web, code, fetcher=fetch_while_collector_saves)
+        assert item is not None and item.status == "ready" and item.image_data == image
+        assert stock_logo(code, db=web).body == image
 
 
 def test_stock_response_exposes_internal_logo_url() -> None:
